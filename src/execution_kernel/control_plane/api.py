@@ -5,6 +5,10 @@
 #     kill switch, and a live monitor snapshot.
 #   - Endpoints assert on concrete request models via pydantic and return
 #     plain dicts so the frontend stays model-agnostic.
+# 2026-08-09  opencode
+#   - Added CORS middleware so the static GitHub Pages dashboard can call the
+#     API. Origins are read from CORS_ORIGINS env var (comma-separated); default
+#     allows the GitHub Pages site, localhost, and 127.0.0.1.
 # WHY: Phase 10 — operators need a dashboard-facing REST surface over the
 #      ControlPlane facade.
 
@@ -12,12 +16,28 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from execution_kernel.control_plane.plane import ControlPlane
+
+
+def _cors_origins() -> list[str]:
+    """Return allowed CORS origins from env var or sensible defaults."""
+    raw = os.getenv("CORS_ORIGINS", "")
+    if raw:
+        if raw.strip() == "*":
+            return ["*"]
+        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return [
+        "https://Akpan-byte.github.io",
+        "http://localhost",
+        "http://127.0.0.1",
+    ]
 
 
 class AccountCreate(BaseModel):
@@ -55,6 +75,13 @@ class _Api:
 
     def router(self) -> FastAPI:
         app = FastAPI(title="Execution Kernel Control Plane", version="0.1.0")
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=_cors_origins(),
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
         plane = self.plane
 
         @app.get("/health")

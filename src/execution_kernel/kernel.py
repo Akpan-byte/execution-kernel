@@ -33,8 +33,13 @@
 #   - Roll back slot state on failed entry (abort_entry_attempt) and decrement
 #     pending actions on failed flatten (abort_flatten_attempt). Prevents slots
 #     from being stuck ENTERING or permanently busy after a broker error.
-# WHY: Phase 12 E2E dry-run exposed that broker fills never reached the slot,
-#      leaving it stuck in ENTERING despite the broker reporting FILLED.
+# 2026-08-09  opencode
+#   - Wired RiskGuard into the event loop: fills feed realized-PnL deltas to
+#     record_fill(); account snapshots feed equity to update_equity() so daily
+#     loss / drawdown kill-switch trips are automatic.
+#   - Passed working orders from OrderManager into reconcile() so MISSING_ORDER
+#     discrepancies are actually detected.
+# WHY: The QA swarm static audit identified these gaps before live deployment.
 
 """Main ExecutionKernel orchestrator."""
 
@@ -47,7 +52,7 @@ from typing import TYPE_CHECKING, Any
 from execution_kernel.account.account import Account, AccountGroup
 from execution_kernel.account.registry import AccountRegistry
 from execution_kernel.config import KernelConfig
-from execution_kernel.events import BrokerEvent, OrderFilled
+from execution_kernel.events import AccountSnapshotReceived, BrokerEvent, OrderFilled
 from execution_kernel.lifecycle.fill_detector import FillDetector
 from execution_kernel.lifecycle.oco_registry import OCORegistry
 from execution_kernel.lifecycle.order_manager import OrderManager
@@ -378,7 +383,9 @@ class ExecutionKernel:
             # flatten -- and must not resurrect the position.
             if not slot.has_position and not slot.is_busy:
                 return
+            prev_realized = slot.realized_pnl
             slot.mark_entry_acked(self._side_of_fill(fill), fill.qty, fill.price)
+            self.risk_guard.record_fill(fill, slot.realized_pnl - prev_realized)
             if not slot.has_position:
                 self.stop_sync.deregister_slot(slot.slot_id)
 
@@ -392,8 +399,15 @@ class ExecutionKernel:
         return Side.BUY if value in ("BUY", "buy", "B", "1") else Side.SELL
 
     def on_broker_event(self, event: BrokerEvent) -> None:
-        """Route broker events to the order manager and slot machinery."""
+        """Route broker events to the order manager, risk guard, and slot machinery."""
         self.order_manager.on_broker_event(event)
+
+        # Feed account snapshots into the risk guard for equity/drawdown checks.
+        if isinstance(event, AccountSnapshotReceived):
+            account = getattr(event, "account", None)
+            if account is not None and hasattr(account, "effective_equity"):
+                self.risk_guard.update_equity(account.effective_equity())
+
         fill = getattr(event, "fill", None)
         if isinstance(event, OrderFilled) and fill is None:
             # Expanded lifecycle variant without an embedded fill object: build
@@ -411,6 +425,10 @@ class ExecutionKernel:
             )
         if fill is not None:
             self.on_fill(fill)
+
+    def update_equity(self, equity: float) -> None:
+        """Update the risk guard with current account equity."""
+        self.risk_guard.update_equity(equity)
 
     # -- protective stops -----------------------------------------------------
 
@@ -447,7 +465,9 @@ class ExecutionKernel:
                 self.reconciler.reconcile_positions(position_slots, broker_positions)
             )
             discrepancies.extend(
-                self.reconciler.reconcile_orders([], broker_orders)
+                self.reconciler.reconcile_orders(
+                    self.order_manager.working_orders_for(account_id), broker_orders
+                )
             )
         return discrepancies
 

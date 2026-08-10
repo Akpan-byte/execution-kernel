@@ -1,4 +1,9 @@
 # CHANGE_SUMMARY
+# 2026-08-09  opencode
+#   - Added tests for the three paper.py fixes: symbol-scoped close_position,
+#     weighted-average price on scale-in, and STOP_LIMIT trigger/fill logic.
+# WHY: Cover corrected semantics that previous tests did not exercise.
+#
 # 2026-08-09  coder
 #   - Created unit tests for ``execution_kernel.broker.paper.PaperBrokerAdapter``
 #     Phase 1 stub (NotImplementedError expectations, empty event stream).
@@ -25,8 +30,7 @@ from execution_kernel.interfaces import (
     OrderIntent,
     OrderUpdate,
 )
-from execution_kernel.types import OrderType, OrderSide
-
+from execution_kernel.types import Direction, OrderSide, OrderType
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -318,3 +322,146 @@ def test_fill_probability_config():
     """fill_probability config should be accessible."""
     broker = PaperBrokerAdapter(fill_probability=0.9)
     assert broker.fill_probability == 0.9
+
+
+@pytest.mark.anyio
+async def test_close_position_is_symbol_scoped():
+    """close_position() should only cancel orders and close the target symbol."""
+    broker = PaperBrokerAdapter()
+    broker.set_price(45000.0, 45001.0)
+
+    await broker.place_order(_market_intent(symbol="YMU26", qty=2))
+    await broker.place_order(_market_intent(symbol="ESZ4", qty=3))
+    await asyncio.sleep(0.05)
+
+    # Add a working limit order on each symbol.
+    ymu_limit = _limit_intent(symbol="YMU26", limit_price=44000.0)
+    esz_limit = _limit_intent(symbol="ESZ4", limit_price=44000.0)
+    ymu_res = await broker.place_order(ymu_limit)
+    esz_res = await broker.place_order(esz_limit)
+
+    close_result = await broker.close_position("acct-1", "YMU26")
+    assert close_result.success
+    assert close_result.closed_qty == 2
+
+    await asyncio.sleep(0.05)
+
+    positions = await broker.get_positions("acct-1")
+    assert len(positions) == 1
+    assert positions[0].symbol == "ESZ4"
+    assert positions[0].size == 3
+
+    orders = await broker.get_orders("acct-1")
+    assert any(o.order_id == esz_res.order_id and o.is_working for o in orders)
+    assert any(o.order_id == ymu_res.order_id and not o.is_working for o in orders)
+
+
+@pytest.mark.anyio
+async def test_weighted_average_price_on_scale_in():
+    """Adding to a same-side position should update the weighted average price."""
+    broker = PaperBrokerAdapter()
+    broker.set_price(45000.0, 45000.0)
+
+    await broker.place_order(_market_intent(qty=1))
+    await asyncio.sleep(0.05)
+
+    broker.set_price(46000.0, 46000.0)
+    await broker.place_order(_market_intent(qty=1))
+    await asyncio.sleep(0.05)
+
+    positions = await broker.get_positions("acct-1")
+    assert len(positions) == 1
+    assert positions[0].size == 2
+    assert positions[0].average_price == pytest.approx(45500.0)
+    assert positions[0].direction == Direction.LONG
+
+
+@pytest.mark.anyio
+async def test_stop_limit_buy_fills_when_triggered_and_limit_crossed():
+    """A buy STOP_LIMIT fills once stop is triggered and market is inside limit."""
+    broker = PaperBrokerAdapter()
+    broker.set_price(44900.0, 44900.0)
+
+    intent = OrderIntent(
+        intent_id="sl1",
+        account_id="acct-1",
+        symbol="YMU26",
+        order_type=OrderType.STOP_LIMIT,
+        side=OrderSide.BUY,
+        qty=1,
+        stop_price=45000.0,
+        limit_price=45100.0,
+    )
+    await broker.place_order(intent)
+    await asyncio.sleep(0.05)
+
+    # Below the stop trigger: no fill.
+    broker.set_price(44950.0, 44950.0)
+    await asyncio.sleep(0.05)
+    assert await broker.get_positions("acct-1") == []
+
+    # Triggered (>= stop) and inside limit (<= limit): fill.
+    broker.set_price(45050.0, 45050.0)
+    await asyncio.sleep(0.05)
+    positions = await broker.get_positions("acct-1")
+    assert len(positions) == 1
+    assert positions[0].size == 1
+
+
+@pytest.mark.anyio
+async def test_stop_limit_sell_no_fill_when_triggered_past_limit():
+    """A sell STOP_LIMIT does not fill if market blows through the limit."""
+    broker = PaperBrokerAdapter()
+    broker.set_price(45100.0, 45100.0)
+
+    intent = OrderIntent(
+        intent_id="sl2",
+        account_id="acct-1",
+        symbol="YMU26",
+        order_type=OrderType.STOP_LIMIT,
+        side=OrderSide.SELL,
+        qty=1,
+        stop_price=45000.0,
+        limit_price=44900.0,
+    )
+    await broker.place_order(intent)
+    await asyncio.sleep(0.05)
+
+    # Triggered (<= stop) but below limit (not >= limit): no fill.
+    broker.set_price(44800.0, 44800.0)
+    await asyncio.sleep(0.05)
+    assert await broker.get_positions("acct-1") == []
+
+    # Back inside limit after trigger: fill.
+    broker.set_price(44950.0, 44950.0)
+    await asyncio.sleep(0.05)
+    positions = await broker.get_positions("acct-1")
+    assert len(positions) == 1
+    assert positions[0].size == 1
+    assert positions[0].direction == Direction.SHORT
+
+
+@pytest.mark.anyio
+async def test_stop_limit_without_limit_price_acts_as_stop_market():
+    """A STOP_LIMIT with no limit_price should behave like STOP_MARKET."""
+    broker = PaperBrokerAdapter()
+    broker.set_price(44900.0, 44900.0)
+
+    intent = OrderIntent(
+        intent_id="sl3",
+        account_id="acct-1",
+        symbol="YMU26",
+        order_type=OrderType.STOP_LIMIT,
+        side=OrderSide.BUY,
+        qty=1,
+        stop_price=45000.0,
+    )
+    await broker.place_order(intent)
+    await asyncio.sleep(0.05)
+
+    broker.set_price(45050.0, 45050.0)
+    await asyncio.sleep(0.05)
+
+    positions = await broker.get_positions("acct-1")
+    assert len(positions) == 1
+    assert positions[0].size == 1

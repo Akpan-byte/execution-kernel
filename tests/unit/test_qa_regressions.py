@@ -2,11 +2,11 @@
 # 2026-08-09  opencode
 #   - Added QA regression tests for broker-failure rollback paths discovered
 #     during the agent-swarm quality-assurance pass.
-#   - Tests that a rejected entry placement returns the slot to FLAT (not stuck
-#     ENTERING) and that a failed flatten decrements pending actions so the
-#     slot remains WORKING and can be retried.
-# WHY: The swarm static audit found these two state-machine gaps; these tests
-#      prevent regression on the live path.
+#   - Added tests for OrderManager working-order tracking + MISSING_ORDER
+#     reconcile detection, and RiskGuard kill-switch wiring via fills and
+#     account snapshots.
+# WHY: The swarm static audit found these state-machine and wiring gaps; these
+#      tests prevent regression on the live path.
 
 """QA regression tests for failure rollback paths."""
 
@@ -19,12 +19,16 @@ import pytest
 from execution_kernel.account.account import Account
 from execution_kernel.broker.paper import PaperBrokerAdapter
 from execution_kernel.config import KernelConfig
+from execution_kernel.events import AccountSnapshotReceived
 from execution_kernel.kernel import ExecutionKernel
 from execution_kernel.strategy.commands import EnterPosition, FlattenSlot
 from execution_kernel.strategy.slot import SlotState
 from execution_kernel.types import (
+    AccountSnapshot,
     CloseResult,
     EntryOrderSpec,
+    FillEvent,
+    OrderIntent,
     OrderResult,
     OrderSide,
     OrderType,
@@ -112,3 +116,95 @@ async def test_failed_flatten_rolls_back_pending_actions() -> None:
     assert result[0]["ok"]
     assert slot.state == SlotState.FLAT
     assert slot.qty == 0
+
+
+@pytest.mark.asyncio
+async def test_order_manager_tracks_working_orders_and_reconcile_detects_missing() -> None:
+    """Placed orders live in OrderManager; reconcile spots broker-only orders."""
+    broker = PaperBrokerAdapter()
+    kernel = _kernel_with(broker, "qa-orders", "paper")
+
+    result = await kernel.execute_command(
+        EnterPosition(
+            account="paper",
+            symbol="NQ",
+            side=Side.BUY,
+            qty=1,
+            entry_order=EntryOrderSpec(
+                order_type=OrderType.MARKET,
+                side=OrderSide.BUY,
+            ),
+        )
+    )
+    assert result[0]["ok"]
+    order_id = result[0]["order_id"]
+    assert order_id in kernel.order_manager._working_orders
+
+    # Cancel the kernel order so it leaves the working-order book.
+    cancel_res = await kernel.order_manager.cancel_order(order_id, broker)
+    assert cancel_res.success
+    assert order_id not in kernel.order_manager._working_orders
+
+    # Place an order directly with the broker, bypassing the kernel.
+    direct = OrderIntent(
+        intent_id="direct",
+        account_id="paper",
+        symbol="NQ",
+        order_type=OrderType.LIMIT,
+        side=OrderSide.BUY,
+        qty=1,
+        limit_price=100.0,
+    )
+    direct_res = await broker.place_order(direct)
+    assert direct_res.success
+
+    discrepancies = await kernel.reconcile()
+    missing = [d for d in discrepancies if d.discrepancy_type == "MISSING_ORDER"]
+    assert any(str(direct_res.order_id) in d.broker_value for d in missing)
+
+
+@pytest.mark.asyncio
+async def test_risk_guard_drawdown_kill_switch_wired_via_account_snapshot() -> None:
+    """AccountSnapshotReceived events feed equity into the risk guard."""
+    broker = PaperBrokerAdapter()
+    kernel = _kernel_with(broker, "qa-risk", "paper")
+    kernel.risk_guard.max_drawdown_pct = 0.05
+
+    kernel.on_broker_event(
+        AccountSnapshotReceived(account=AccountSnapshot(account_id="paper", equity=100000.0))
+    )
+    assert not kernel.risk_guard.kill_switch_active
+
+    kernel.on_broker_event(
+        AccountSnapshotReceived(account=AccountSnapshot(account_id="paper", equity=94000.0))
+    )
+    assert kernel.risk_guard.kill_switch_active
+
+
+@pytest.mark.asyncio
+async def test_risk_guard_daily_loss_kill_switch_wired_via_fill() -> None:
+    """Closing fills with realized loss feed the daily-loss kill switch."""
+    from datetime import UTC, datetime
+
+    kernel = _kernel_with(PaperBrokerAdapter(), "qa-risk2", "paper")
+    kernel.risk_guard.max_daily_loss = 100.0
+
+    slot = kernel.ensure_slot("paper", "NQ", "strat")
+    slot.mark_entry_sent()
+    slot.mark_entry_acked(Side.BUY, 1, 20000.0)
+
+    kernel.on_fill(
+        FillEvent(
+            fill_id="loss-1",
+            order_id="o1",
+            account_id="paper",
+            side=Side.SELL,
+            qty=1,
+            price=19900.0,
+            timestamp=datetime.now(UTC),
+            symbol="NQ",
+            tags={"slot_id": slot.slot_id},
+        )
+    )
+    assert kernel.risk_guard.kill_switch_active
+    assert kernel.risk_guard._daily_realized_loss == pytest.approx(100.0)

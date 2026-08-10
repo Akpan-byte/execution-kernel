@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Execution Kernel Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b0c10;
+      --panel: #1f2833;
+      --text: #c5c6c7;
+      --muted: #8e9194;
+      --accent: #66fcf1;
+      --danger: #ff4c4c;
+      --warn: #ffb84d;
+      --ok: #45a049;
+      --border: #45a29e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      padding: 1rem 2rem;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 1rem;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1.4rem;
+      color: var(--accent);
+      letter-spacing: 0.05em;
+    }
+    .config {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    input[type="url"] {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 0.4rem 0.6rem;
+      border-radius: 4px;
+      min-width: 260px;
+    }
+    button {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--accent);
+      padding: 0.4rem 0.8rem;
+      border-radius: 4px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button:hover { background: #2c3a47; }
+    button.danger { border-color: var(--danger); color: var(--danger); }
+    button.danger:hover { background: #3a1f1f; }
+    main {
+      padding: 1.5rem 2rem;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 1.5rem;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid #2c3a47;
+      border-radius: 6px;
+      padding: 1rem;
+    }
+    .card h2 {
+      margin: 0 0 0.75rem 0;
+      font-size: 1rem;
+      color: var(--accent);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      padding: 0.35rem 0;
+      border-bottom: 1px solid #2c3a47;
+    }
+    .row:last-child { border-bottom: none; }
+    .label { color: var(--muted); }
+    .value { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 700;
+    }
+    .badge.ok { background: rgba(69, 160, 73, 0.2); color: var(--ok); }
+    .badge.warn { background: rgba(255, 184, 77, 0.2); color: var(--warn); }
+    .badge.danger { background: rgba(255, 76, 76, 0.2); color: var(--danger); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.45rem 0.3rem;
+      border-bottom: 1px solid #2c3a47;
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .empty { color: var(--muted); font-style: italic; padding: 0.5rem 0; }
+    .log {
+      grid-column: 1 / -1;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .log-entry { font-size: 0.85rem; margin-bottom: 0.3rem; }
+    .log-entry.error { color: var(--danger); }
+    .log-entry.warn { color: var(--warn); }
+    .actions { display: flex; gap: 0.5rem; margin-top: 0.75rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Execution Kernel Dashboard</h1>
+    <div class="config">
+      <label for="apiUrl">API URL</label>
+      <input id="apiUrl" type="url" placeholder="http://localhost:8000" />
+      <button id="saveUrl">Save</button>
+      <button id="refreshNow">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Health</h2>
+      <div class="row"><span class="label">Kernel ID</span><span class="value" id="kernelId">—</span></div>
+      <div class="row"><span class="label">Health</span><span class="value" id="health">—</span></div>
+      <div class="row"><span class="label">Last Update</span><span class="value" id="lastUpdate">—</span></div>
+    </section>
+
+    <section class="card">
+      <h2>Kill Switch</h2>
+      <div class="row"><span class="label">Status</span><span class="value" id="killStatus">—</span></div>
+      <div class="row"><span class="label">Daily Realized Loss</span><span class="value" id="dailyLoss">—</span></div>
+      <div class="row"><span class="label">Equity</span><span class="value" id="equity">—</span></div>
+      <div class="actions">
+        <button id="activateKs" class="danger">Activate</button>
+        <button id="resetKs">Reset</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Accounts</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Name</th><th>Broker</th><th>Adapter</th></tr></thead>
+        <tbody id="accountsBody"><tr><td colspan="4" class="empty">No accounts</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Slots</h2>
+      <table>
+        <thead><tr><th>Slot</th><th>State</th><th>Side</th><th>Qty</th><th>Avg Entry</th></tr></thead>
+        <tbody id="slotsBody"><tr><td colspan="5" class="empty">No slots</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Wiring</h2>
+      <table>
+        <thead><tr><th>Strategy</th><th>Account</th><th>Symbol</th><th>Enabled</th></tr></thead>
+        <tbody id="wiringBody"><tr><td colspan="4" class="empty">No wiring</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="card log">
+      <h2>Event Log</h2>
+      <div id="log"></div>
+    </section>
+  </main>
+
+  <script>
+    const DEFAULT_API = 'http://localhost:8000';
+    let apiUrl = localStorage.getItem('ek_api_url') || DEFAULT_API;
+    document.getElementById('apiUrl').value = apiUrl;
+
+    const logEl = document.getElementById('log');
+    function log(msg, type = 'info') {
+      const entry = document.createElement('div');
+      entry.className = `log-entry ${type}`;
+      entry.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+      logEl.prepend(entry);
+      while (logEl.children.length > 100) logEl.lastChild.remove();
+    }
+
+    async function api(method, path, body = null) {
+      const opts = { method, headers: {} };
+      if (body) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(`${apiUrl}${path}`, opts);
+      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+      return res.json();
+    }
+
+    function badge(text, cls) {
+      return `<span class="badge ${cls}">${text}</span>`;
+    }
+
+    async function refresh() {
+      try {
+        const health = await api('GET', '/health');
+        document.getElementById('kernelId').textContent = health.kernel || '—';
+        document.getElementById('health').innerHTML = badge('ok', 'ok');
+      } catch (err) {
+        document.getElementById('health').innerHTML = badge('down', 'danger');
+        log(`Health check failed: ${err.message}`, 'error');
+        return;
+      }
+
+      try {
+        const monitor = await api('GET', '/monitor');
+        document.getElementById('lastUpdate').textContent = monitor.time || new Date().toISOString();
+        const ks = monitor.kill_switch;
+        document.getElementById('killStatus').innerHTML = ks ? badge('ACTIVE', 'danger') : badge('armed', 'ok');
+        document.getElementById('dailyLoss').textContent = (monitor.daily_realized_loss ?? 0).toFixed(2);
+        document.getElementById('equity').textContent = (monitor.equity ?? 0).toFixed(2);
+
+        const accounts = monitor.accounts || [];
+        document.getElementById('accountsBody').innerHTML = accounts.length
+          ? accounts.map(a => `<tr><td>${a.account_id}</td><td>${a.name}</td><td>${a.broker}</td><td>${a.adapter ? 'yes' : 'no'}</td></tr>`).join('')
+          : '<tr><td colspan="4" class="empty">No accounts</td></tr>';
+
+        const slots = monitor.slots || [];
+        document.getElementById('slotsBody').innerHTML = slots.length
+          ? slots.map(s => `<tr><td>${s.slot_id}</td><td>${s.state}</td><td>${s.side || '-'}</td><td>${s.qty}</td><td>${s.avg_entry.toFixed(2)}</td></tr>`).join('')
+          : '<tr><td colspan="5" class="empty">No slots</td></tr>';
+
+        const wiring = monitor.wiring || [];
+        document.getElementById('wiringBody').innerHTML = wiring.length
+          ? wiring.map(w => `<tr><td>${w.strategy_tag}</td><td>${w.account_id}</td><td>${w.symbol}</td><td>${w.enabled ? 'yes' : 'no'}</td></tr>`).join('')
+          : '<tr><td colspan="4" class="empty">No wiring</td></tr>';
+      } catch (err) {
+        log(`Monitor fetch failed: ${err.message}`, 'error');
+      }
+    }
+
+    document.getElementById('saveUrl').addEventListener('click', () => {
+      apiUrl = document.getElementById('apiUrl').value.trim() || DEFAULT_API;
+      localStorage.setItem('ek_api_url', apiUrl);
+      log(`API URL set to ${apiUrl}`);
+      refresh();
+    });
+
+    document.getElementById('refreshNow').addEventListener('click', refresh);
+
+    document.getElementById('activateKs').addEventListener('click', async () => {
+      try {
+        await api('POST', '/killswitch/activate');
+        log('Kill switch activated');
+        refresh();
+      } catch (err) {
+        log(`Activate failed: ${err.message}`, 'error');
+      }
+    });
+
+    document.getElementById('resetKs').addEventListener('click', async () => {
+      try {
+        await api('POST', '/killswitch/reset');
+        log('Kill switch reset');
+        refresh();
+      } catch (err) {
+        log(`Reset failed: ${err.message}`, 'error');
+      }
+    });
+
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>

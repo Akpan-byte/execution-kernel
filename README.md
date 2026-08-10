@@ -42,3 +42,18 @@ pytest
 mypy src
 ruff check src tests
 ```
+
+## Knowledge graph
+
+This project maintains a living knowledge graph in
+[`docs/knowledge_graph.md`](docs/knowledge_graph.md). Every non-trivial change
+to `src/` must update the graph. See
+[`docs/knowledge_graph_update_guide.md`](docs/knowledge_graph_update_guide.md)
+for the protocol and the pre-commit / CI checks that enforce it.
+
+## Dashboard
+
+A static dashboard is served from `docs/index.html` on GitHub Pages at
+`https://akpan-byte.github.io/execution-kernel/`. It polls the Control Plane
+API; set the API URL in the dashboard header to point at your running kernel
+(e.g., `http://localhost:8000` or the Dublin VPS).

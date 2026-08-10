@@ -1,5 +1,19 @@
 # CHANGE_SUMMARY
 # 2026-08-09  opencode
+#   - Fixed symbol-level close_position: cancels only working orders for the
+#     requested (account_id, symbol) and closes only that symbol's position.
+#     Internal positions are now keyed by "account:symbol".
+#   - Fixed weighted average price in _fill_order when adding to an existing
+#     same-side position: new_avg = (pos.size * pos.average_price + qty * price)
+#     / new_size.
+#   - Added STOP_LIMIT handling in set_price. Buy stop-limit triggers when
+#     mid >= stop_price and fills when mid <= limit_price; sell stop-limit
+#     triggers when mid <= stop_price and fills when mid >= limit_price. A
+#     missing limit_price is treated as STOP_MARKET.
+# WHY: close_position was account-wide, average price was reset on every add,
+#      and STOP_LIMIT orders were ignored by the price engine.
+#
+# 2026-08-09  opencode
 #   - Fixed PaperBrokerAdapter to round-trip the kernel slot_id: the intent's
 #     tags["slot_id"] is stored on the WorkingOrder and re-emitted on every
 #     FillEvent so ExecutionKernel.on_fill can ack the owning slot in the full
@@ -65,15 +79,17 @@ class PaperBrokerAdapter(BrokerAdapter):
         """Set the broker as connected."""
         self._connected = True
 
+    @staticmethod
+    def _position_key(account_id: str, symbol: str) -> str:
+        """Return the internal key for an account+symbol position."""
+        return f"{account_id}:{symbol}"
+
     def set_price(self, bid: float, ask: float) -> None:
         """Update market price to trigger limit/stop orders."""
         self._mid_price = (bid + ask) / 2.0
         # Check limit/stop orders
         for order_id, order in list(self._orders.items()):
-            if not (
-                order.is_working
-                and order.order_type in (OrderType.LIMIT, OrderType.STOP_MARKET)
-            ):
+            if not order.is_working:
                 continue
             if order.order_type == OrderType.LIMIT:
                 # simplistic cross check
@@ -90,6 +106,26 @@ class PaperBrokerAdapter(BrokerAdapter):
                 )
                 if cross:
                     asyncio.create_task(self._fill_order(order_id, order.stop_price, order.qty))
+            elif order.order_type == OrderType.STOP_LIMIT:
+                if order.limit_price is None:
+                    # Treat as a plain stop-market order.
+                    cross = (
+                        (order.is_buy and self._mid_price >= order.stop_price)
+                        or (not order.is_buy and self._mid_price <= order.stop_price)
+                    )
+                    fill_price = order.stop_price
+                else:
+                    triggered = (
+                        (order.is_buy and self._mid_price >= order.stop_price)
+                        or (not order.is_buy and self._mid_price <= order.stop_price)
+                    )
+                    cross = triggered and (
+                        (order.is_buy and self._mid_price <= order.limit_price)
+                        or (not order.is_buy and self._mid_price >= order.limit_price)
+                    )
+                    fill_price = order.limit_price
+                if cross:
+                    asyncio.create_task(self._fill_order(order_id, fill_price, order.qty))
 
     async def _fill_order(self, order_id: str, price: float, qty: int) -> None:
         if order_id not in self._orders:
@@ -142,8 +178,9 @@ class PaperBrokerAdapter(BrokerAdapter):
 
         # update position
         dir_val = Direction.LONG if order.is_buy else Direction.SHORT
-        if order.account_id not in self._positions:
-            self._positions[order.account_id] = PositionSnapshot(
+        pos_key = self._position_key(str(order.account_id), str(order.symbol))
+        if pos_key not in self._positions:
+            self._positions[pos_key] = PositionSnapshot(
                 account_id=order.account_id,
                 direction=dir_val,
                 size=qty,
@@ -151,21 +188,26 @@ class PaperBrokerAdapter(BrokerAdapter):
                 symbol=order.symbol
             )
         else:
-            pos = self._positions[order.account_id]
+            pos = self._positions[pos_key]
             # simplified position logic
             if pos.direction == dir_val:
                 new_size = pos.size + qty
-                self._positions[order.account_id] = PositionSnapshot(
+                new_avg = (
+                    (pos.size * pos.average_price + qty * price) / new_size
+                    if new_size > 0
+                    else price
+                )
+                self._positions[pos_key] = PositionSnapshot(
                     account_id=order.account_id,
                     direction=dir_val,
                     size=new_size,
-                    average_price=price,
+                    average_price=new_avg,
                     symbol=order.symbol
                 )
             else:
                 if qty >= pos.size:
                     new_size = qty - pos.size
-                    self._positions[order.account_id] = PositionSnapshot(
+                    self._positions[pos_key] = PositionSnapshot(
                         account_id=order.account_id,
                         direction=dir_val if new_size > 0 else Direction.LONG,
                         size=new_size,
@@ -173,7 +215,7 @@ class PaperBrokerAdapter(BrokerAdapter):
                         symbol=order.symbol
                     )
                 else:
-                    self._positions[order.account_id] = PositionSnapshot(
+                    self._positions[pos_key] = PositionSnapshot(
                         account_id=order.account_id,
                         direction=pos.direction,
                         size=pos.size - qty,
@@ -266,11 +308,11 @@ class PaperBrokerAdapter(BrokerAdapter):
 
     async def get_positions(self, account: str) -> list[Any]:
         """Return broker-side positions for an account."""
-        if account in self._positions:
-            pos = self._positions[account]
-            if pos.size > 0:
-                return [pos]
-        return []
+        return [
+            pos
+            for pos in self._positions.values()
+            if str(pos.account_id) == str(account) and pos.size > 0
+        ]
 
     async def get_orders(self, account: str) -> list[Any]:
         """Return all orders on the simulated book for an account."""
@@ -278,12 +320,17 @@ class PaperBrokerAdapter(BrokerAdapter):
 
     async def close_position(self, account: str, symbol: str) -> CloseResult:
         """Cancel working orders and market-close the account's symbol position."""
-        for o in self._orders.values():
-            if str(o.account_id) == str(account) and o.is_working:
+        for o in list(self._orders.values()):
+            if (
+                str(o.account_id) == str(account)
+                and str(o.symbol) == str(symbol)
+                and o.is_working
+            ):
                 await self.cancel_order(str(o.order_id))
 
-        if account in self._positions:
-            pos = self._positions[account]
+        pos_key = self._position_key(str(account), str(symbol))
+        if pos_key in self._positions:
+            pos = self._positions[pos_key]
             if pos.size > 0:
                 # Place market order to close
                 intent = OrderIntent(

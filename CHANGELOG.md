@@ -50,8 +50,10 @@ untracked and NOT yet committed. If another agent continues, commit the
 
 ## Status as of 2026-08-09T23:16 UTC (OpenCode agent)
 
-**FULL TEST SUITE: 411 passing, 0 failing.** Phases 0–13 complete. Agent-swarm QA
-pass completed on top of the 409 baseline.
+**FULL TEST SUITE: 419 passing, 0 failing.** All remaining open findings from
+the QA swarm have been fixed, a static dashboard has been deployed to GitHub
+Pages, and the project has been pushed to
+https://github.com/Akpan-byte/execution-kernel.
 
 ### Completed since 21:00 pickup
 
@@ -72,55 +74,54 @@ pass completed on top of the 409 baseline.
        the real fill inside `BrokerFillEvent` (`events.FillEvent.fill`).
 - **Phase 13 — Docs**: `docs/operator_runbook.md` and
   `docs/strategy_migration_runbook.md`.
-- **Agent-swarm QA pass** (this session):
+- **Agent-swarm QA pass**:
   - Spawned 4 QA subagents: suite stability, clean-room E2E, static audit,
     legacy parity + hygiene.
   - Suite stability: 12 full-suite runs → **1,684/1,684 passes**, no flakiness,
     no Hypothesis deadline strikes, zero skips.
-  - Hygiene subagent found + fixed 2 issues:
-    1. `.hypothesis/` cache not in `.gitignore` → added.
-    2. `docs/operator_runbook.md:145` cited test-only `_slot_from_snapshot` as
-       operator code → clarified as pseudo-code.
-  - Static audit + clean-room E2E found + fixed 2 more real state-machine bugs:
-    1. `_cmd_enter` left the slot stuck in `ENTERING` if `place_order` failed.
-       Added `StrategySlot.abort_entry_attempt()` and roll back on failure.
-    2. `_cmd_flatten` left `_pending_actions` incremented if `close_position`
-       failed, making the slot permanently busy. Added
-       `StrategySlot.abort_flatten_attempt()` and decrement on failure.
-  - Added `tests/unit/test_qa_regressions.py` (2 tests) to lock in the fixes.
-  - Clean-room E2E script at `/tmp/opencode/qa_e2e.py` passes 5/5 scenarios:
-    entry reaches slot, kill switch blocks entry, stale fill after flatten is
-    dropped, failed entry rolls back, failed flatten rolls back + retry succeeds.
+  - Hygiene fixes: `.hypothesis/` added to `.gitignore`; runbook pseudo-code
+    clarified.
+  - State-machine fixes: `_cmd_enter` rollback on failed placement,
+    `_cmd_flatten` rollback on failed close; covered by
+    `tests/unit/test_qa_regressions.py`.
+- **Open findings fixed**:
+  1. `OrderManager` now tracks working orders; `ExecutionKernel.reconcile()`
+     passes them to the reconciler so `MISSING_ORDER` discrepancies are detected.
+  2. `RiskGuard` is wired into the event loop: fills feed realized-PnL deltas to
+     `record_fill()` and account snapshots feed equity to `update_equity()` for
+     automatic daily-loss / drawdown kill-switch trips.
+  3. `PaperBrokerAdapter.close_position()` is now symbol-scoped.
+  4. `PaperBrokerAdapter` computes weighted-average price when adding to a
+     same-side position.
+  5. `PaperBrokerAdapter.set_price()` handles `STOP_LIMIT` orders.
+- **Dashboard + GitHub Pages**:
+  - Static dashboard at `docs/index.html` polls `/health`, `/monitor`,
+    `/accounts`, `/wiring`, and kill-switch endpoints.
+  - CORS middleware added to `api.py` with `CORS_ORIGINS` env var.
+  - GitHub Pages enabled; deployment workflow at `.github/workflows/pages.yml`.
+  - Dashboard URL: `https://akpan-byte.github.io/execution-kernel/`
+- **Knowledge graph + sync**:
+  - Added `docs/knowledge_graph.md` with Mermaid diagram, component/edge tables,
+    and system-context map.
+  - Added `docs/knowledge_graph_update_guide.md` and CI/hook checks.
+  - Added `scripts/sync-to-github.sh` for periodic local auto-sync.
+- **Repository**: initialized standalone git repo and pushed to
+  `Akpan-byte/execution-kernel` (public, for Pages).
 
 ### Current test / lint state
-- `pytest tests/ -q` → **411 passed**.
-- New/changed files are ruff-clean. Repo-wide ruff still shows ~110 pre-existing
-  violations in swarm files (docstrings, UP041 in projectx_feed.py) — not
-  blockers, not introduced by this work.
+- `pytest tests/ -q` → **419 passed**.
+- Clean-room E2E script `/tmp/opencode/qa_e2e.py` → **5/5 passed**.
+- New/changed files are ruff-clean. Repo-wide ruff still shows ~700 pre-existing
+  violations (docstrings, UP041, etc.) in swarm files — not blockers, not
+  introduced by this work.
 
-### Open findings (not fixed — require design decision)
-- `ExecutionKernel.reconcile()` passes an empty list for kernel working orders,
-  so the `MISSING_ORDER` discrepancy type is never produced. The `OrderManager`
-  currently does not persist working orders (its `_working_orders` dict is
-  never populated). Fix: have `place_order/cancel_order/on_broker_event` track
-  working orders and pass them to the reconciler.
-- `RiskGuard.update_equity()` and `record_fill()` are not wired into the kernel
-  loop, so daily-loss / drawdown kill-switch trips are inert except when the
-  operator manually flips the switch. Fix: feed equity updates and per-fill PnL
-  into the guard from `on_fill` / account snapshots.
-- `PaperBrokerAdapter.close_position()` is account-level, not symbol-level; a
-  multi-symbol paper account would over-close.
-- `PaperBrokerAdapter._fill_order()` resets position `average_price` to the last
-  fill price instead of the weighted average when adding to the same side.
-- `PaperBrokerAdapter.set_price()` does not handle `STOP_LIMIT` orders.
-
-### Next Agent: Start Here
-1. Commit the `execution_kernel` tree — it is still untracked in the `/config`
-   repo. `git add projects/trading/live-bots/execution_kernel && git commit`.
-2. Decide on the open findings above (reconcile order tracking and risk-guard
-   wiring are the two highest-value gaps before live trading).
-3. Wire a real `ProjectXAdapter`/`MarketDataAdapter` for live bars (runbook §7).
-4. Deploy per `docs/operator_runbook.md` §7 checklist.
+### Next Agent / Operator: Start Here
+1. The repo is on GitHub and Pages is live. Pull `main` before any new work.
+2. To keep GitHub in sync, run `bash scripts/sync-to-github.sh` after changes
+   (or install the `.githooks/pre-commit` hook with `git config core.hooksPath .githooks`).
+3. Before live trading: deploy the Control Plane API to the Dublin VPS, point
+   the dashboard at the VPS URL, and wire a live `ProjectXFeedAdapter`.
+4. Update `docs/knowledge_graph.md` for every material `src/` change.
 
 ### Commit status
 - `execution_kernel/` is still untracked in the `/config` git repo. Commit the
@@ -151,3 +152,9 @@ pass completed on top of the 409 baseline.
   adding QA regression tests. Fixed hygiene flags, found/fixed two broker-failure
   state-machine rollback bugs, produced clean-room E2E script and open-finding
   list. Updated this changelog.
+- 2026-08-09T23:30 UTC (OpenCode): fixed all remaining open findings (order
+  manager tracking + reconcile MISSING_ORDER, risk-guard wiring, paper broker
+  symbol-level close / weighted avg / STOP_LIMIT). Added static dashboard +
+  GitHub Pages deployment, knowledge graph + update protocol, sync script.
+  Pushed everything to https://github.com/Akpan-byte/execution-kernel. Final
+  suite 419 green. Updated this changelog.

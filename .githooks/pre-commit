@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Pre-commit hook: remind/committers to update the knowledge graph when src/
+# files change. Install with: git config core.hooksPath .githooks
+
+set -euo pipefail
+
+STAGED=$(git diff --cached --name-only)
+
+if echo "$STAGED" | grep -q '^src/' && ! echo "$STAGED" | grep -q '^docs/knowledge_graph.md'; then
+  echo "ERROR: staged changes in src/ but docs/knowledge_graph.md was not updated."
+  echo "Update the knowledge graph, then commit again."
+  echo "Override with git commit --no-verify only for trivial non-semantic changes."
+  exit 1
+fi
