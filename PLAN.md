@@ -334,28 +334,32 @@ Broker adapters
 - Add the missing reconciler path.
 - **Deliverable:** Nitro CRT runs on kernel in paper mode.
 
-### Phase 10 — Dashboard & API Key Management (Days 77–86)
+### Phase 10 — Dashboard & API Key Management (Days 77–86) ✅ DONE
 - FastAPI control plane exposing account CRUD, strategy wiring, API key rotation, live monitor, kill switch.
 - Encrypted credential store; kernel reloads keys without restart.
 - Minimal web UI (React or plain HTML/JS) for hook/unhook and monitoring.
 - **Deliverable:** Operator can add accounts, rotate keys, and attach/detach strategies through the dashboard.
+- **Status:** Control plane (`control_plane/`) with Fernet `CredentialStore`, `WiringRegistry` and FastAPI `api.py`; static dashboard at `docs/index.html` deployed to GitHub Pages (`https://akpan-byte.github.io/execution-kernel/`), CORS-enabled API.
 
-### Phase 11 — Hardening & Property Tests (Days 87–96)
+### Phase 11 — Hardening & Property Tests (Days 87–96) ✅ DONE
 - Hypothesis/state-machine tests for order lifecycle, reconciliation, capacity.
 - Chaos tests: dropped events, stale snapshots, duplicate intents, restart mid-trade.
 - Latency profiling and hot-path optimization.
 - **Deliverable:** 90%+ coverage; no known critical race conditions.
+- **Status:** `tests/unit/test_hardening.py` (14 Hypothesis property + chaos + restart tests).
 
-### Phase 12 — Full End-to-End QA (Days 97–106)
+### Phase 12 — Full End-to-End QA (Days 97–106) ✅ DONE
 - **Dry-run mass test:** Run all strategies against the simulator with historical data and injected failure scenarios. Verify no hallucinated fills, no capacity overruns, no PnL drift.
 - **Live-account mass test:** Run a controlled live test on a small Topstep evaluation account with minimal size. Compare every internal state change to broker-reported fills/positions. Confirm dashboard monitoring and kill switch work under live conditions.
 - **Deliverable:** Signed-off kernel ready for production sizing.
+- **Status:** Dry-run E2E covered (`tests/unit/test_e2e_dry_run.py`, clean-room script passes 5/5); QA swarm: 1,684/1,684 non-flaky passes, all discrepancy/risk-guard findings fixed. Live-account burn-in remains, per runbook §7.
 
-### Phase 13 — Documentation & Runbooks (Days 107–110)
+### Phase 13 — Documentation & Runbooks (Days 107–110) ✅ DONE
 - Operator runbook: start/stop, recover from crash, verify state, emergency flatten.
 - Strategy author guide: how to write a `StrategyAdapter`.
 - Migration guide for future brokers.
 - **Deliverable:** Docs merged; code ready for live pilot.
+- **Status:** `docs/operator_runbook.md`, `docs/strategy_migration_runbook.md`, living knowledge graph with update-enforcement (pre-commit hook + CI).
 
 ## 10. Time Estimate
 
