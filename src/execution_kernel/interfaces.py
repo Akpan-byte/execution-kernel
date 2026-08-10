@@ -19,6 +19,9 @@
 # 2026-08-10  qa-agent
 #   - Kept the ``yield`` placeholder in ``MarketDataAdapter.on_event`` and added
 #     ``# type: ignore[misc]`` so mypy accepts the abstract async generator.
+# 2026-08-10  qa-agent
+#   - Moved the ``BrokerAdapter`` re-export to the top-level import block so
+#     ruff no longer reports E402 (module-level import not at top of file).
 # WHY: A bare ``yield`` preserves the async-generator return type for subclasses;
 #     ``...`` would make the base method a coroutine and break overrides.
 

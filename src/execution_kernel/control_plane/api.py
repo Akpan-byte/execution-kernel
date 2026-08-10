@@ -16,8 +16,12 @@
 #   - Fixed PUT /credentials/{account_id}/{name} to accept the new secret in the
 #     request body (CredentialRotate) instead of as a URL query parameter, so
 #     secrets are not written to access logs or browser history.
+# 2026-08-10  swarm_impl
+#   - Awaited async kill-switch methods on ControlPlane so flatten results are
+#     returned through the REST surface.
 # WHY: Phase 10 — operators need a dashboard-facing REST surface over the
 #      ControlPlane facade. Secrets must never travel in URLs or be logged.
+#      Kill switch must now flatten positions, so endpoints return the result.
 
 """FastAPI control plane for the execution kernel."""
 
@@ -161,11 +165,25 @@ class _Api:
 
         @app.post("/killswitch/activate")
         async def killswitch_on() -> dict[str, Any]:
-            return plane.activate_kill_switch()
+            return await plane.activate_kill_switch()
 
         @app.post("/killswitch/reset")
         async def killswitch_off() -> dict[str, Any]:
             return plane.reset_kill_switch()
+
+        @app.post("/killswitch/activate/{account_id}")
+        async def killswitch_account_on(account_id: str) -> dict[str, Any]:
+            result = await plane.activate_account_kill_switch(account_id)
+            if not result["ok"]:
+                raise HTTPException(status_code=404, detail=result)
+            return result
+
+        @app.post("/killswitch/reset/{account_id}")
+        async def killswitch_account_off(account_id: str) -> dict[str, Any]:
+            result = plane.reset_account_kill_switch(account_id)
+            if not result["ok"]:
+                raise HTTPException(status_code=404, detail=result)
+            return result
 
         # -- wiring -----------------------------------------------------------
 

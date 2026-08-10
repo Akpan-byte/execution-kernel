@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+from enum import Enum
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -63,16 +64,28 @@ class _MockEvent:
 
 
 class _EventBus:
-    """Minimal stand-in for project_x_py.event_bus.EventBus."""
+    """Minimal stand-in for project_x_py.event_bus.EventBus.
+
+    Normalizes event types to their string values so the adapter can register
+    with the SDK enum while tests continue to emit with the kernel enum.
+    """
 
     def __init__(self) -> None:
-        self._handlers: dict[Any, list[Any]] = {}
+        self._handlers: dict[str, list[Any]] = {}
+
+    @staticmethod
+    def _normalize(event_type: Any) -> str:
+        if isinstance(event_type, Enum):
+            return str(event_type.value)
+        return str(event_type)
 
     async def on(self, event_type, handler) -> None:
-        self._handlers.setdefault(event_type, []).append(handler)
+        key = self._normalize(event_type)
+        self._handlers.setdefault(key, []).append(handler)
 
     def emit(self, event_type, event) -> None:
-        for handler in self._handlers.get(event_type, []):
+        key = self._normalize(event_type)
+        for handler in self._handlers.get(key, []):
             asyncio.create_task(handler(event))
 
 
@@ -137,9 +150,9 @@ async def _collect_events(adapter, count: int, timeout: float = 1.0):
 @pytest.mark.anyio
 async def test_on_event_registers_event_bus_handlers(adapter, event_bus):
     await adapter._ensure_event_handlers_registered()
-    assert EventType.ORDER_FILLED in event_bus._handlers
-    assert EventType.ORDER_CANCELLED in event_bus._handlers
-    assert EventType.ORDER_REJECTED in event_bus._handlers
+    assert EventType.ORDER_FILLED.value in event_bus._handlers
+    assert EventType.ORDER_CANCELLED.value in event_bus._handlers
+    assert EventType.ORDER_REJECTED.value in event_bus._handlers
 
 
 # -----------------------------------------------------------------------------

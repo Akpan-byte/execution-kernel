@@ -12,7 +12,12 @@
 #   - Removed unused datetime field from internal OHLC buffer and narrowed its
 #     type to dict[str, float]; this fixes mypy errors in the default CRT
 #     recogniser.
-# WHY: Kernel must be able to run Nitro CRT in paper mode before live.
+# 2026-08-10  swarm_impl
+#   - Hard-disabled NitroCrtAdapter from trading. All public callback methods
+#     now return empty command lists, preventing any EnterPosition emission.
+#   - Added class-level ENABLED flag for a single, explicit toggle point.
+# WHY: Nitro CRT is being retired from the kernel; the adapter must remain
+#      importable for compatibility but must not place orders.
 
 """Nitro CRT strategy adapter for the execution kernel."""
 
@@ -56,9 +61,15 @@ class _CrtSlot:
 
 
 class NitroCrtAdapter(StrategyAdapter):
-    """One-setup-per-session CRT adapter with fixed-RR bracket."""
+    """One-setup-per-session CRT adapter with fixed-RR bracket.
+
+    NOTE: This adapter is currently hard-disabled from trading. It remains
+    importable for backward compatibility, but all market-data and lifecycle
+    callbacks return empty command lists so no orders are generated.
+    """
 
     STRATEGY_TAG = "NITRO_CRT"
+    ENABLED = False
 
     def __init__(
         self,
@@ -173,22 +184,23 @@ class NitroCrtAdapter(StrategyAdapter):
     # -- StrategyAdapter API --------------------------------------------------
 
     async def on_bar(self, bar: Any, ctx: StrategyContext) -> list[StrategyCommand]:
-        """Evaluate a bar; emit a bracket setup if the backend fires."""
-        return self._evaluate(bar.timestamp, bar.open, bar.high, bar.low, bar.close)
+        """Disabled: Nitro CRT must not emit any orders."""
+        if self.ENABLED:
+            return self._evaluate(bar.timestamp, bar.open, bar.high, bar.low, bar.close)
+        return []
 
     async def on_quote(self, quote: Any, ctx: StrategyContext) -> list[StrategyCommand]:
-        """No quote-driven actions in the CRT adapter."""
+        """Disabled: Nitro CRT must not emit any orders."""
         return []
 
     async def on_fill(self, fill: Any, ctx: StrategyContext) -> list[StrategyCommand]:
-        """Bracket still working after entry; kernel manages stop/targets."""
-        # Bracket still working after entry; kernel manages stop/targets.
+        """Disabled: Nitro CRT must not emit any orders."""
         return []
 
     async def on_position_update(
         self, position: Any, ctx: StrategyContext
     ) -> list[StrategyCommand]:
-        """No position-driven actions in the CRT adapter."""
+        """Disabled: Nitro CRT must not emit any orders."""
         return []
 
 

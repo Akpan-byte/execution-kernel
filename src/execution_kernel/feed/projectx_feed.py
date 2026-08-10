@@ -20,6 +20,9 @@
 #     longer reports "Cannot assign to a type" when the SDK is not installed.
 #   - Restructured quote payload ``data`` extraction to satisfy mypy's narrow
 #     dict-type check.
+#   - Moved execution_kernel imports above the optional SDK fallback block to
+#     satisfy E402 and captured the realtime client in a local variable before
+#     the nested subscription coroutine to avoid a nullable union-attr error.
 # WHY: Provides a broker-agnostic market-data adapter for the execution kernel
 #      while isolating ProjectX SDK quirks in one module.
 

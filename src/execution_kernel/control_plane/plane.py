@@ -9,8 +9,20 @@
 #   - Fixed create_account AccountId typing and made delete_account purge the
 #     account's credentials via CredentialStore.delete_account() so stale secrets
 #     don't linger (no per-credential decryption required).
+# 2026-08-10  swarm_impl
+#   - Made activate_kill_switch and activate_account_kill_switch async so they
+#     can await ExecutionKernel.flatten_all / flatten_account. Results now
+#     include a ``flattened`` list so the dashboard can confirm positions were
+#     actually closed.
+# 2026-08-10  swarm_qa
+#   - Added update_account() so the dashboard can edit account metadata
+#     (name, broker, credentials_ref, max_contracts, daily_loss_limit) without
+#     deleting and recreating the account. The account kill-switch state is
+#     preserved across updates.
 # WHY: Phase 10 — the dashboard must read/write kernel state through one
-#      narrow API instead of reaching into kernel internals.
+#      narrow API instead of reaching into kernel internals. Kill switch must
+#      flatten live exposure per PLAN §9, not just block new entries.
+#      Account CRUD requires an update path, not just create/read/delete.
 
 """Operator control plane facade."""
 
@@ -92,6 +104,7 @@ class ControlPlane:
                     "credentials_ref": account.credentials_ref if account else "",
                     "max_contracts": account.max_contracts if account else 0,
                     "daily_loss_limit": account.daily_loss_limit if account else 0.0,
+                    "kill_switch_active": account.kill_switch_active if account else False,
                     "adapter": self.kernel.registry.get_adapter(account_id) is not None,
                 }
             )
@@ -99,15 +112,50 @@ class ControlPlane:
 
     # -- kill switch ----------------------------------------------------------
 
-    def activate_kill_switch(self) -> dict[str, Any]:
-        """Halt all new entries across the kernel."""
+    async def activate_kill_switch(self) -> dict[str, Any]:
+        """Halt all new entries across the kernel and flatten open positions."""
         self.kernel.risk_guard.activate_kill_switch()
-        return {"ok": True, "kill_switch": True, "at": _now_iso()}
+        flattened = await self.kernel.flatten_all(reason="global_kill_switch")
+        return {
+            "ok": True,
+            "kill_switch": True,
+            "scope": "global",
+            "at": _now_iso(),
+            "flattened": flattened,
+        }
 
     def reset_kill_switch(self) -> dict[str, Any]:
         """Reset the daily loss floor and re-arm trading."""
         self.kernel.risk_guard.reset_daily()
-        return {"ok": True, "kill_switch": False, "at": _now_iso()}
+        return {"ok": True, "kill_switch": False, "scope": "global", "at": _now_iso()}
+
+    async def activate_account_kill_switch(self, account_id: str) -> dict[str, Any]:
+        """Halt new entries for a single account and flatten its positions."""
+        changed = self.kernel.registry.set_kill_switch(account_id, True)
+        if not changed:
+            return {"ok": False, "error": f"unknown account: {account_id}"}
+        flattened = await self.kernel.flatten_account(account_id, reason="account_kill_switch")
+        return {
+            "ok": True,
+            "kill_switch": True,
+            "scope": "account",
+            "account_id": account_id,
+            "at": _now_iso(),
+            "flattened": flattened,
+        }
+
+    def reset_account_kill_switch(self, account_id: str) -> dict[str, Any]:
+        """Re-arm a single account after a kill switch."""
+        changed = self.kernel.registry.set_kill_switch(account_id, False)
+        if not changed:
+            return {"ok": False, "error": f"unknown account: {account_id}"}
+        return {
+            "ok": True,
+            "kill_switch": False,
+            "scope": "account",
+            "account_id": account_id,
+            "at": _now_iso(),
+        }
 
     # -- strategy wiring ------------------------------------------------------
 

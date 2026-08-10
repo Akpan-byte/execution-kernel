@@ -1,4 +1,17 @@
 # CHANGE_SUMMARY
+# 2026-08-10  kilo
+#   - Registered both ``idempotency_key`` and ``custom_tag`` in
+#     ``_pending_intent_slots`` during ``place_order`` so fill events that arrive
+#     before the broker response can be correlated regardless of whether the
+#     adapter echoes the stable idempotency key or the unique broker-facing tag.
+# 2026-08-10  kilo
+#   - Added get_working_order(order_id) so the kernel can resolve the slot that
+#     owns an order before the working-order book is mutated by a terminal fill.
+# 2026-08-10  swarm_impl
+#   - Added remove_working_order() so the reconciler can purge stale internal
+#     orders that the broker no longer reports.
+# WHY: Two-way order reconciliation requires both canceling unknown broker
+#      orders and dropping internal orders that have silently disappeared.
 # 2026-08-09  kilo
 #   - Implemented OrderManager with idempotency and OCO registration.
 # 2026-08-09  opencode
@@ -59,6 +72,8 @@ class OrderManager:
     kernel_id: str = ""
     _placed_intents: set[str] = field(default_factory=set)
     _working_orders: dict[str, WorkingOrder] = field(default_factory=dict)
+    _pending_intent_slots: dict[str, str] = field(default_factory=dict)
+    _terminal_order_ids: set[str] = field(default_factory=set)
     oco_registry: OCORegistry = field(default_factory=OCORegistry)
 
     def _hash_intent(self, intent: OrderIntent) -> str:
@@ -99,22 +114,42 @@ class OrderManager:
         )
 
     async def place_order(self, intent: OrderIntent, broker: Any) -> OrderResult:
-        """Place an order idempotently."""
+        """Place an order idempotently.
+
+        Register a pending slot correlation before the broker await so that a
+        fill event that arrives during the placement window can still resolve
+        its owning slot.  If a terminal event already removed the working order
+        by the time the broker response returns, skip resurrecting it.
+        """
         intent_hash = self._hash_intent(intent)
         if intent_hash in self._placed_intents:
             return OrderResult(success=True, order_id=None, error_message="Idempotent skip")
 
+        slot_id = intent.tags.get("slot_id") if intent.tags else None
+        if slot_id is not None and intent.idempotency_key:
+            self._pending_intent_slots[intent.idempotency_key] = str(slot_id)
+            # The broker echoes custom_tag back in fill events, so also map the
+            # broker-facing tag to the slot for fill correlation.
+            if intent.custom_tag and intent.custom_tag != intent.idempotency_key:
+                self._pending_intent_slots[intent.custom_tag] = str(slot_id)
+
         result: OrderResult = await broker.place_order(intent)
 
+        if intent.idempotency_key:
+            self._pending_intent_slots.pop(intent.idempotency_key, None)
+        if intent.custom_tag and intent.custom_tag != intent.idempotency_key:
+            self._pending_intent_slots.pop(intent.custom_tag, None)
+
         if result.success and result.order_id:
-            order_id = result.order_id
+            order_id = str(result.order_id)
             self._placed_intents.add(intent_hash)
-            self._working_orders[str(order_id)] = self._working_order_from_intent(
-                intent, order_id
-            )
+            if order_id not in self._terminal_order_ids:
+                self._working_orders[order_id] = self._working_order_from_intent(
+                    intent, result.order_id
+                )
             if intent.linked_order_id:
                 self.oco_registry.register_pair(
-                    order_id,
+                    result.order_id,
                     intent.linked_order_id,
                     symbol=str(intent.symbol),
                     account_id=str(intent.account_id),
@@ -185,6 +220,9 @@ class OrderManager:
             order_id = str(event.broker_order_id)
             order = self._working_orders.get(order_id)
             if order is None:
+                # The fill may have arrived before the broker response returned.
+                # Mark the order terminal so place_order does not resurrect it.
+                self._terminal_order_ids.add(order_id)
                 return
             # Treat fills with remaining quantity as partial and keep tracking.
             if event.remaining_qty is not None and event.remaining_qty > 0:
@@ -216,6 +254,7 @@ class OrderManager:
             order_id = str(event.broker_order_id)
             self._working_orders.pop(order_id, None)
             self.oco_registry.remove(order_id)
+            self._terminal_order_ids.add(order_id)
             return
 
         if isinstance(event, OrderStatusUpdated):
@@ -250,6 +289,14 @@ class OrderManager:
             else:
                 self._working_orders[order_id] = updated
 
+    def get_working_order(self, order_id: str) -> WorkingOrder | None:
+        """Return a single working order by broker order id, if known."""
+        return self._working_orders.get(str(order_id))
+
+    def get_pending_slot_id(self, idempotency_key: str) -> str | None:
+        """Return the slot_id registered for an in-flight intent, if any."""
+        return self._pending_intent_slots.get(idempotency_key)
+
     def get_working_orders(self, slot_id: str) -> list[WorkingOrder]:
         """Return all working orders for a given slot_id."""
         return [o for o in self._working_orders.values() if o.slot_id == slot_id]
@@ -259,6 +306,18 @@ class OrderManager:
         return [
             o for o in self._working_orders.values() if str(o.account_id) == str(account_id)
         ]
+
+    def remove_working_order(self, order_id: str) -> bool:
+        """Remove a working order from the internal book.
+
+        Used by the reconciler when the broker no longer reports the order.
+        """
+        key = str(order_id)
+        if key not in self._working_orders:
+            return False
+        self._working_orders.pop(key, None)
+        self.oco_registry.remove(key)
+        return True
 
 
 __all__ = ["OrderManager"]

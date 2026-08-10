@@ -41,31 +41,39 @@ class RithmicAdapter(BrokerAdapter):
     """BrokerAdapter implementation for async_rithmic (future)."""
 
     async def connect(self) -> None:
+        """Establish connection to Rithmic."""
         raise NotImplementedError
 
     async def place_order(self, intent: OrderIntent) -> OrderResult:
+        """Place an order with Rithmic."""
         raise NotImplementedError
 
     async def modify_order(
         self, order_id: str | OrderId, update: OrderUpdate
     ) -> ModifyResult:
+        """Modify an existing working order."""
         raise NotImplementedError
 
     async def cancel_order(self, order_id: str | OrderId) -> CancelResult:
+        """Cancel a working order."""
         raise NotImplementedError
 
     async def get_positions(self, account: str | AccountId) -> list[PositionSnapshot]:
+        """Return current positions for the account."""
         raise NotImplementedError
 
     async def get_orders(self, account: str | AccountId) -> list[WorkingOrder]:
+        """Return current working orders for the account."""
         raise NotImplementedError
 
     async def close_position(
         self, account: str | AccountId, symbol: str | Symbol
     ) -> CloseResult:
+        """Flatten the position for the given account and symbol."""
         raise NotImplementedError
 
     async def on_event(self) -> AsyncGenerator[BrokerEvent, None]:
+        """Yield broker events from the Rithmic feed."""
         yield  # type: ignore[misc]
 
 

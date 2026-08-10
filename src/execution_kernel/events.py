@@ -198,6 +198,7 @@ class OrderFilled(BrokerEvent):
     commission: float = 0.0
     fees: float = 0.0
     liquidity: str = ""
+    custom_tag: str = ""
 
 
 @dataclass(frozen=True, slots=True)

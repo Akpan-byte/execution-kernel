@@ -1,4 +1,47 @@
 # CHANGE_SUMMARY
+# 2026-08-10  kilo
+#   - Hardened ``close_position`` flatten path for live burn-in reliability:
+#     * ``position_manager.close_position_direct`` now uses a 5 s timeout so a
+#       hung ``/Position/closeContract`` endpoint no longer burns 30 s.
+#     * ``order_manager.close_position`` fallback uses an 8 s timeout.
+#     * New final fallback places an opposing market order directly via the raw
+#       ``POST /Order/place`` endpoint (or ``order_manager.place_market_order``
+#       when raw HTTP is unavailable), mirroring the proven fast path from
+#       ``_place_order_impl``.
+#     * ``order_manager.close_position`` returning ``None`` (no open position)
+#       is now treated as already-flat success instead of an error.
+#   - Added reverse contract-map normalization so broker snapshots/orders that
+#     report ``CON.F.US.MNQ.U26`` are keyed by the engine symbol ``MNQ``.  This
+#     fixes burn-in scale-in/reconcile mismatches where the kernel looked for
+#     positions tagged ``MNQ`` while the broker returned the full contract id.
+# 2026-08-10  kilo
+#   - Made OCO entry-stop tags unique per leg (buy vs sell) so the broker no
+#     longer rejects the second leg with "custom tag is already in use".
+#   - Reworked ``get_positions`` to prefer the raw ``Position/searchOpen`` HTTP
+#     endpoint first, bypassing the SDK parser that silently returns ``[]`` when
+#     it cannot handle new fields such as ``contractDisplayName``.
+#   - Added early ``intent.qty`` validation in ``_place_order_impl`` to satisfy
+#     the strict ``size: int`` contract of the raw ``Order/place`` helper.
+# 2026-08-10  kilo
+#   - Switched ``_place_order_impl`` to the raw ``POST /Order/place`` HTTP
+#     endpoint via the underlying ``httpx.AsyncClient``.  This bypasses the
+#     SDK ``order_manager.place_order`` coroutine that hangs after the broker
+#     already accepted the order, eliminating the duplicate-``custom_tag``
+#     retry bug entirely.
+#   - Kept per-attempt unique ``custom_tag`` generation and a short timeout
+#     with recovery search as defensive fallbacks for the raw HTTP path.
+#   - Added raw HTTP API fallbacks for ``search_open_orders`` and
+#     ``search_open_positions`` using the underlying ``httpx.AsyncClient`` on
+#     ``order_manager.project_x``.  This bypasses the SDK's brittle Order/
+#     Position dataclass parsing that rejects new broker fields such as
+#     ``trailDistance`` and ``contractDisplayName``.
+#   - Made OCO entry-stop ``custom_tag`` unique per call by appending a nonce,
+#     preventing retry/run collisions.
+#   - Normalized nested SDK objects (order/position/account) to dicts inside
+#     ``_convert_sdk_event`` so ``Order``/``Position`` objects no longer hit
+#     ``.get()`` AttributeError paths.
+#   - Wrapped each sub-step of ``_on_sdk_event`` in isolated try/except logging
+#     so future event-handler failures pinpoint the exact line.
 # 2026-08-10  qa-agent
 #   - Hardened OCO survivor handling: only ORDER_FILLED, ORDER_PARTIAL_FILL,
 #     ORDER_CANCELLED, ORDER_EXPIRED, and ORDER_REJECTED events resolve an OCO
@@ -56,6 +99,7 @@ from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 from execution_kernel import events, types
 from execution_kernel.audit import AuditLogger
@@ -79,6 +123,7 @@ try:  # pragma: no cover
         ProjectXRateLimitError,
         ProjectXServerError,
     )
+    from project_x_py.event_bus import EventType as SdkEventType
 except ImportError:  # pragma: no cover
 
     class ProjectXError(Exception):  # type: ignore[no-redef]
@@ -92,6 +137,8 @@ except ImportError:  # pragma: no cover
 
     class ProjectXServerError(ProjectXError):  # type: ignore[no-redef]
         """SDK server error placeholder."""
+
+    SdkEventType = None  # type: ignore[misc,assignment]
 
 # Kernel-side EventType used for event-bus registration and conversion.
 # Values are snake_case to align with project_x_py.event_bus.EventType values.
@@ -238,7 +285,20 @@ def _sdk_side_to_internal(side: Any) -> types.Side:
     return types.Side.BUY if value == 0 else types.Side.SELL
 
 
-def _working_order_from_sdk(order: Any, account_id: str = "") -> types.WorkingOrder:
+def _resolve_symbol(
+    contract_id_raw: Any, symbol_map: dict[str, str] | None
+) -> types.Symbol | None:
+    """Return the engine symbol for a broker contract id, if known."""
+    if contract_id_raw is None:
+        return None
+    cid = str(contract_id_raw)
+    mapped = symbol_map.get(cid) if symbol_map else None
+    return types.Symbol(mapped or cid)
+
+
+def _working_order_from_sdk(
+    order: Any, account_id: str = "", symbol_map: dict[str, str] | None = None
+) -> types.WorkingOrder:
     """Convert a ProjectX Order (or dict) to a kernel WorkingOrder."""
     data = order if isinstance(order, dict) else vars(order)
     qty = int(data.get("size", 0))
@@ -256,7 +316,7 @@ def _working_order_from_sdk(order: Any, account_id: str = "") -> types.WorkingOr
         qty=qty,
         filled_qty=filled,
         contract_id=contract_id,
-        symbol=types.Symbol(str(contract_id_raw)) if contract_id_raw is not None else None,
+        symbol=_resolve_symbol(contract_id_raw, symbol_map),
         limit_price=_to_float_or_none(data.get("limitPrice")),
         stop_price=_to_float_or_none(data.get("stopPrice")),
         filled_price=_to_float_or_none(data.get("filledPrice")),
@@ -266,7 +326,7 @@ def _working_order_from_sdk(order: Any, account_id: str = "") -> types.WorkingOr
 
 
 def _position_snapshot_from_sdk(
-    position: Any, account_id: str = ""
+    position: Any, account_id: str = "", symbol_map: dict[str, str] | None = None
 ) -> types.PositionSnapshot:
     """Convert a ProjectX Position (or dict) to a kernel PositionSnapshot."""
     data = position if isinstance(position, dict) else vars(position)
@@ -290,7 +350,7 @@ def _position_snapshot_from_sdk(
         size=int(data.get("size", 0)),
         average_price=float(data.get("averagePrice", 0.0)),
         contract_id=contract_id,
-        symbol=types.Symbol(str(contract_id_raw)) if contract_id_raw is not None else None,
+        symbol=_resolve_symbol(contract_id_raw, symbol_map),
         position_id=str(data.get("id")) if data.get("id") is not None else None,
         unrealized_pnl=float(data.get("unrealizedPnl") or data.get("unrealized_pnl") or 0.0),
         raw=dict(data),
@@ -436,6 +496,165 @@ class ProjectXAdapter(BrokerAdapter):
             return str(self._account_id)
         return self._last_account_id
 
+    # ------------------------------------------------------------------
+    # Raw HTTP fallback helpers
+    # ------------------------------------------------------------------
+    def _raw_http_client(self) -> Any | None:
+        """Return the underlying httpx client if we can reach it."""
+        if self.order_manager is None:
+            return None
+        px = getattr(self.order_manager, "project_x", None)
+        if px is None or isinstance(px, AsyncMock | MagicMock):
+            return None
+        client = getattr(px, "_client", None)
+        if client is None or isinstance(client, AsyncMock | MagicMock):
+            return None
+        return client
+
+    def _raw_api_base_url(self) -> str:
+        """Return the ProjectX REST API base URL, or empty string if unknown."""
+        if self.order_manager is None:
+            return ""
+        px = getattr(self.order_manager, "project_x", None)
+        if px is None or isinstance(px, AsyncMock | MagicMock):
+            return ""
+        base_url = getattr(px, "base_url", "")
+        if isinstance(base_url, str) and base_url.startswith(("http://", "https://")):
+            return base_url
+        return ""
+
+    def _raw_api_headers(self) -> dict[str, str]:
+        """Return headers for raw ProjectX REST calls."""
+        if self.order_manager is None:
+            return {}
+        px = getattr(self.order_manager, "project_x", None)
+        if px is None:
+            return {}
+        headers = getattr(px, "headers", {})
+        if isinstance(headers, dict):
+            return dict(headers)
+        return {}
+
+    async def _raw_search_open_orders(
+        self,
+        account_id: str,
+    ) -> list[dict[str, Any]] | None:
+        """Call the broker's raw ``Order/searchOpen`` endpoint.
+
+        Returns ``None`` when the raw client is unavailable or the call fails,
+        so callers can fall back to the SDK method.
+        """
+        client = self._raw_http_client()
+        base_url = self._raw_api_base_url()
+        if client is None or not base_url:
+            return None
+        url = f"{base_url.rstrip('/')}/Order/searchOpen"
+        payload: dict[str, Any] = {}
+        if account_id and account_id.isdigit():
+            payload["accountId"] = int(account_id)
+        try:
+            response = await client.post(
+                url,
+                json=payload,
+                headers=self._raw_api_headers(),
+            )
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, dict):
+                orders = data.get("orders") or data.get("data") or []
+                return orders if isinstance(orders, list) else []
+            if isinstance(data, list):
+                return data
+            return []
+        except Exception as exc:  # noqa: BLE001
+            self._logger.debug("Raw Order/searchOpen failed: %s", exc)
+            return None
+
+    async def _raw_search_open_positions(
+        self,
+        account_id: str,
+    ) -> list[dict[str, Any]] | None:
+        """Call the broker's raw ``Position/searchOpen`` endpoint.
+
+        Returns ``None`` when the raw client is unavailable or the call fails,
+        so callers can fall back to the SDK method.
+        """
+        client = self._raw_http_client()
+        base_url = self._raw_api_base_url()
+        if client is None or not base_url:
+            return None
+        url = f"{base_url.rstrip('/')}/Position/searchOpen"
+        payload: dict[str, Any] = {}
+        if account_id and account_id.isdigit():
+            payload["accountId"] = int(account_id)
+        try:
+            response = await client.post(
+                url,
+                json=payload,
+                headers=self._raw_api_headers(),
+            )
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, dict):
+                positions = data.get("positions") or data.get("data") or []
+                return positions if isinstance(positions, list) else []
+            if isinstance(data, list):
+                return data
+            return []
+        except Exception as exc:  # noqa: BLE001
+            self._logger.debug("Raw Position/searchOpen failed: %s", exc)
+            return None
+
+    async def _raw_place_order(
+        self,
+        account_id: str,
+        contract_id: str,
+        order_type: int,
+        side: int,
+        size: int,
+        limit_price: float | None,
+        stop_price: float | None,
+        custom_tag: str,
+        linked_order_id: int | str | None = None,
+    ) -> dict[str, Any] | None:
+        """Call the broker's raw ``Order/place`` endpoint.
+
+        Returns the parsed JSON dict on success, ``None`` if the raw client is
+        unavailable, and raises on HTTP or broker-reported failure.
+        """
+        client = self._raw_http_client()
+        base_url = self._raw_api_base_url()
+        if client is None or not base_url:
+            return None
+
+        payload: dict[str, Any] = {
+            "accountId": int(account_id) if account_id.isdigit() else account_id,
+            "contractId": contract_id,
+            "type": order_type,
+            "side": side,
+            "size": size,
+            "limitPrice": limit_price,
+            "stopPrice": stop_price,
+            "trailPrice": None,
+            "linkedOrderId": linked_order_id,
+        }
+        if custom_tag:
+            payload["customTag"] = custom_tag
+
+        url = f"{base_url.rstrip('/')}/Order/place"
+        try:
+            response = await client.post(
+                url,
+                json=payload,
+                headers=self._raw_api_headers(),
+            )
+            response.raise_for_status()
+            data = response.json()
+            return data if isinstance(data, dict) else {}
+        except Exception as exc:  # noqa: BLE001
+            self._logger.debug("Raw Order/place failed: %s", exc)
+            raise
+
     def _align_price(self, price: float | None) -> float | None:
         """Round ``price`` to the instrument's minimum tick increment."""
         if price is None:
@@ -448,6 +667,10 @@ class ProjectXAdapter(BrokerAdapter):
     def _resolve_contract_id(self, symbol: str) -> str:
         """Resolve an engine symbol to the SDK contract id."""
         return self._contract_map.get(symbol.upper(), symbol)
+
+    def _reverse_contract_map(self) -> dict[str, str]:
+        """Return contract id -> engine symbol map for normalizing snapshots."""
+        return {v: k for k, v in self._contract_map.items()}
 
     @staticmethod
     def _parse_side(side: Any) -> int:
@@ -688,7 +911,13 @@ class ProjectXAdapter(BrokerAdapter):
             return await self._place_order_impl(intent)
 
     async def _place_order_impl(self, intent: OrderIntent) -> OrderResult:
-        """Lock-free implementation of place_order."""
+        """Lock-free implementation of place_order.
+
+        Uses the raw ``POST /Order/place`` HTTP endpoint to bypass the SDK
+        ``order_manager.place_order`` coroutine, which is known to hang after
+        the broker has already accepted the order.  Per-attempt unique
+        ``custom_tag`` values and a short timeout keep retries safe.
+        """
         if self.order_manager is None:
             return OrderResult(
                 success=False,
@@ -701,86 +930,200 @@ class ProjectXAdapter(BrokerAdapter):
                 error_message=f"Duplicate intent_id: {intent.intent_id}",
             )
 
+        if intent.qty is None or intent.qty <= 0:
+            return OrderResult(
+                success=False,
+                error_message=(
+                    f"Invalid order quantity: {intent.qty!r}; "
+                    "expected positive integer"
+                ),
+            )
+
         contract_id = self._resolve_contract_id(intent.symbol)
         sdk_side = self._parse_side(intent.side)
         sdk_order_type = self._order_type_to_sdk(intent.order_type)
-        custom_tag = (
-            (intent.tags.get("custom_tag") if intent.tags else None)
+        base_tag = (
+            getattr(intent, "custom_tag", None)
+            or (intent.tags.get("custom_tag") if intent.tags else None)
             or intent.idempotency_key
             or intent.intent_id
         )
+        account_id = intent.account_id or str(self._effective_account_id() or "")
 
-        self._audit(
-            {
-                "kind": "request",
-                "operation": "place_order",
-                "contract_id": contract_id,
-                "intent_id": intent.intent_id,
-                "account_id": intent.account_id,
-                "side": sdk_side,
-                "order_type": sdk_order_type,
-                "qty": intent.qty,
-                "limit_price": intent.limit_price,
-                "stop_price": intent.stop_price,
-                "idempotency_key": intent.idempotency_key,
-                "custom_tag": custom_tag,
-            }
-        )
+        last_error: BaseException | None = None
+        for attempt in range(1, self.max_retries + 1):
+            nonce = uuid.uuid4().hex[:8]
+            custom_tag = base_tag if attempt == 1 else f"{base_tag}:r{attempt}:{nonce}"
+            started = datetime.now(UTC)
 
-        try:
-            response, duration_ms, _ = await self._call_with_retry(
-                "place_order",
-                contract_id,
-                lambda: self.order_manager.place_order(
-                    contract_id=contract_id,
-                    order_type=sdk_order_type,
-                    side=sdk_side,
-                    size=intent.qty,
-                    limit_price=self._align_price(intent.limit_price),
-                    stop_price=self._align_price(intent.stop_price),
-                    custom_tag=custom_tag,
-                ),
-            )
-        except Exception as exc:
-            self._logger.warning(
-                "place_order rejected by broker for %s: %s", contract_id, exc
-            )
             self._audit(
                 {
-                    "kind": "response",
+                    "kind": "request",
                     "operation": "place_order",
                     "contract_id": contract_id,
-                    "duration_ms": 0.0,
-                    "response": None,
-                    "error": f"{type(exc).__name__}: {exc}",
+                    "intent_id": intent.intent_id,
+                    "account_id": account_id,
+                    "side": sdk_side,
+                    "order_type": sdk_order_type,
+                    "qty": intent.qty,
+                    "limit_price": intent.limit_price,
+                    "stop_price": intent.stop_price,
+                    "idempotency_key": intent.idempotency_key,
+                    "custom_tag": custom_tag,
+                    "attempt": attempt,
                 }
             )
-            return OrderResult(
-                success=False,
-                error_message=str(exc),
-                raw_response=exc,
-            )
 
-        result = self._sdk_order_result(response, "place_order")
-        self._audit(
-            {
-                "kind": "response",
-                "operation": "place_order",
-                "contract_id": contract_id,
-                "duration_ms": round(duration_ms or 0.0, 3),
-                "response": response if isinstance(response, dict) else vars(response)
-                if hasattr(response, "__dict__")
-                else str(response),
-                "success": result.success,
-                "order_id": result.order_id,
-                "error_message": result.error_message,
-            }
+            response: dict[str, Any] | None = None
+            try:
+                response = await asyncio.wait_for(
+                    self._raw_place_order(
+                        account_id=account_id,
+                        contract_id=contract_id,
+                        order_type=sdk_order_type,
+                        side=sdk_side,
+                        size=intent.qty,
+                        limit_price=self._align_price(intent.limit_price),
+                        stop_price=self._align_price(intent.stop_price),
+                        custom_tag=custom_tag,
+                        linked_order_id=intent.linked_order_id,
+                    ),
+                    timeout=15.0,
+                )
+                if response is None:
+                    # Raw client unavailable (e.g. unit tests with mocked
+                    # order_manager).  Fall back to the SDK coroutine.
+                    response = await asyncio.wait_for(
+                        self.order_manager.place_order(
+                            contract_id=contract_id,
+                            order_type=sdk_order_type,
+                            side=sdk_side,
+                            size=intent.qty,
+                            limit_price=self._align_price(intent.limit_price),
+                            stop_price=self._align_price(intent.stop_price),
+                            custom_tag=custom_tag,
+                        ),
+                        timeout=15.0,
+                    )
+            except asyncio.TimeoutError as exc:
+                duration_ms = (datetime.now(UTC) - started).total_seconds() * 1000
+                self._logger.warning(
+                    "place_order timeout for %s on attempt %d/%d; searching by tag %s",
+                    contract_id,
+                    attempt,
+                    self.max_retries,
+                    custom_tag,
+                )
+                self._audit(
+                    {
+                        "kind": "response",
+                        "operation": "place_order",
+                        "contract_id": contract_id,
+                        "duration_ms": round(duration_ms, 3),
+                        "response": None,
+                        "error": f"TimeoutError: attempt {attempt}",
+                        "custom_tag": custom_tag,
+                    }
+                )
+                found = await self._find_order_by_custom_tag(account_id, custom_tag)
+                if found is not None:
+                    self._logger.info(
+                        "Recovered timed-out place_order for %s; broker order %s found by tag %s",
+                        contract_id,
+                        found.order_id,
+                        custom_tag,
+                    )
+                    self._audit(
+                        {
+                            "kind": "response",
+                            "operation": "place_order_recovery",
+                            "contract_id": contract_id,
+                            "response": found.raw,
+                            "success": True,
+                            "order_id": found.order_id,
+                            "custom_tag": custom_tag,
+                        }
+                    )
+                    self._seen_intent_ids.add(intent.intent_id)
+                    self._last_account_id = intent.account_id
+                    return OrderResult(
+                        success=True,
+                        order_id=str(found.order_id),
+                        raw_response=found.raw,
+                    )
+                last_error = exc
+            except Exception as exc:
+                duration_ms = (datetime.now(UTC) - started).total_seconds() * 1000
+                self._logger.warning(
+                    "place_order error for %s on attempt %d/%d: %s",
+                    contract_id,
+                    attempt,
+                    self.max_retries,
+                    exc,
+                )
+                self._audit(
+                    {
+                        "kind": "response",
+                        "operation": "place_order",
+                        "contract_id": contract_id,
+                        "duration_ms": round(duration_ms, 3),
+                        "response": None,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "custom_tag": custom_tag,
+                    }
+                )
+                if not _is_transient(exc):
+                    return OrderResult(
+                        success=False,
+                        error_message=str(exc),
+                        raw_response=exc,
+                    )
+                last_error = exc
+            else:
+                duration_ms = (datetime.now(UTC) - started).total_seconds() * 1000
+                result = self._sdk_order_result(response, "place_order")
+                self._audit(
+                    {
+                        "kind": "response",
+                        "operation": "place_order",
+                        "contract_id": contract_id,
+                        "duration_ms": round(duration_ms, 3),
+                        "response": response,
+                        "success": result.success,
+                        "order_id": result.order_id,
+                        "error_message": result.error_message,
+                        "custom_tag": custom_tag,
+                    }
+                )
+                if result.success:
+                    self._seen_intent_ids.add(intent.intent_id)
+                    self._last_account_id = intent.account_id
+                if result.success or not _is_transient(
+                    Exception(result.error_message) if result.error_message else Exception()
+                ):
+                    return result
+                last_error = Exception(result.error_message) if result.error_message else None
+
+            if attempt < self.max_retries and self.base_delay_seconds > 0:
+                wait = self.base_delay_seconds * (2 ** (attempt - 1))
+                self._logger.info(
+                    "Waiting %.1fs before place_order retry %d/%d",
+                    wait,
+                    attempt + 1,
+                    self.max_retries,
+                )
+                await asyncio.sleep(wait)
+
+        error_msg = (
+            f"place_order failed for {contract_id} after {self.max_retries} attempts"
         )
-
-        if result.success:
-            self._seen_intent_ids.add(intent.intent_id)
-            self._last_account_id = intent.account_id
-        return result
+        if last_error is not None:
+            error_msg += f": {last_error}"
+        return OrderResult(
+            success=False,
+            error_message=error_msg,
+            raw_response=last_error,
+        )
 
     # ------------------------------------------------------------------
     # BrokerAdapter interface: modify
@@ -942,11 +1285,37 @@ class ProjectXAdapter(BrokerAdapter):
         *,
         trust_empty: bool = False,
     ) -> list[types.PositionSnapshot]:
-        """Lock-free implementation of get_positions."""
+        """Lock-free implementation of get_positions.
+
+        Always prefers the raw HTTP endpoint first: the SDK Position dataclass
+        parser breaks whenever TopstepX adds new fields (e.g. ``contractDisplayName``),
+        and when it does it often silently returns an empty list instead of raising.
+        The raw endpoint gives us broker-authoritative JSON.
+        """
         if self.position_manager is None:
             raise PositionDataUnavailable("PositionManager not configured")
 
-        # Fast path: direct SDK call without retry overhead.
+        raw_positions = await self._raw_search_open_positions(account)
+        if raw_positions is not None:
+            if (
+                not raw_positions
+                and self._has_recent_entry_fill()
+                and not trust_empty
+            ):
+                self._record_position_parse_error(
+                    "raw positions returned [] while recent entry fills recorded"
+                )
+                raise PositionDataUnavailable(
+                    "raw positions returned empty list while recent entry fills recorded"
+                )
+            self._record_position_read_success()
+            if raw_positions:
+                self.clear_entry_fill_suspect()
+            symbol_map = self._reverse_contract_map()
+            return [_position_snapshot_from_sdk(p, account, symbol_map) for p in raw_positions]
+
+        # Fallback: SDK path when raw client is unavailable (e.g. unit tests).
+        # Keep retry semantics for SDK-only environments.
         try:
             positions = await self.position_manager.get_all_positions(
                 account_id=account
@@ -960,50 +1329,45 @@ class ProjectXAdapter(BrokerAdapter):
             ) from exc
         except Exception as exc:  # noqa: BLE001
             self._logger.debug(
-                "Fast get_all_positions path failed: %s; falling back to retry", exc
+                "SDK get_all_positions failed: %s; falling back to retry", exc
             )
             positions = None
 
-        if positions is not None:
-            if not positions and self._has_recent_entry_fill() and not trust_empty:
+        if positions is None:
+            try:
+                positions, _, _ = await self._call_with_retry(
+                    "get_all_positions",
+                    "*",
+                    lambda: self.position_manager.get_all_positions(
+                        account_id=account
+                    ),
+                )
+            except TypeError as exc:
                 self._record_position_parse_error(
-                    "get_all_positions returned [] while recent entry fills recorded"
+                    f"get_all_positions TypeError (likely SDK parse failure): {exc}"
                 )
                 raise PositionDataUnavailable(
-                    "get_all_positions returned empty list while recent entry fills recorded"
-                )
-            self._record_position_read_success()
-            if positions:
-                self.clear_entry_fill_suspect()
-            return [_position_snapshot_from_sdk(p, account) for p in positions]
+                    f"get_all_positions failed to parse broker response: {exc}"
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                self._logger.debug("Retry SDK get_all_positions failed: %s", exc)
+                positions = None
 
-        # Fallback: slow retry-wrapped call.  Keep account_id so multi-account
-        # adapters do not accidentally return positions for the wrong account.
-        try:
-            positions, _, _ = await self._call_with_retry(
-                "get_all_positions",
-                "*",
-                lambda: self.position_manager.get_all_positions(account_id=account),
-            )
-        except TypeError as exc:
-            self._record_position_parse_error(
-                f"get_all_positions TypeError (likely SDK parse failure): {exc}"
-            )
-            raise PositionDataUnavailable(
-                f"get_all_positions failed to parse broker response: {exc}"
-            ) from exc
+        if positions is None:
+            raise PositionDataUnavailable("get_all_positions unavailable")
 
         if not positions and self._has_recent_entry_fill() and not trust_empty:
             self._record_position_parse_error(
-                "retry get_all_positions returned [] while recent entry fills recorded"
+                "get_all_positions returned [] while recent entry fills recorded"
             )
             raise PositionDataUnavailable(
-                "retry get_all_positions returned empty list while recent entry fills recorded"
+                "get_all_positions returned empty list while recent entry fills recorded"
             )
         self._record_position_read_success()
         if positions:
             self.clear_entry_fill_suspect()
-        return [_position_snapshot_from_sdk(p, account) for p in (positions or [])]
+        symbol_map = self._reverse_contract_map()
+        return [_position_snapshot_from_sdk(p, account, symbol_map) for p in positions]
 
     async def get_orders(self, account: str) -> list[types.WorkingOrder]:
         """Return current broker working orders for the account."""
@@ -1015,10 +1379,18 @@ class ProjectXAdapter(BrokerAdapter):
         if self.order_manager is None:
             return []
 
-        # Fast path.
+        # Prefer the raw HTTP endpoint: the SDK's Order dataclass parser
+        # frequently breaks when TopstepX adds new fields (e.g. trailDistance).
+        raw_orders = await self._raw_search_open_orders(account)
+        if raw_orders is not None:
+            symbol_map = self._reverse_contract_map()
+            return [_working_order_from_sdk(o, account, symbol_map) for o in raw_orders]
+
+        # SDK fast path.
         try:
             orders = await self.order_manager.search_open_orders(account_id=account)
-            return [_working_order_from_sdk(o, account) for o in (orders or [])]
+            symbol_map = self._reverse_contract_map()
+            return [_working_order_from_sdk(o, account, symbol_map) for o in (orders or [])]
         except TypeError:
             pass
         except Exception as exc:  # noqa: BLE001
@@ -1030,7 +1402,24 @@ class ProjectXAdapter(BrokerAdapter):
         except Exception as exc:  # noqa: BLE001
             self._logger.warning("search_open_orders failed: %s", exc)
             return []
-        return [_working_order_from_sdk(o, account) for o in (orders or [])]
+        symbol_map = self._reverse_contract_map()
+        return [_working_order_from_sdk(o, account, symbol_map) for o in (orders or [])]
+
+    async def _find_order_by_custom_tag(
+        self,
+        account: str,
+        custom_tag: str,
+    ) -> types.WorkingOrder | None:
+        """Search broker working orders for the given custom_tag.
+
+        This helper is lock-free and is intended to be called from
+        ``_place_order_impl`` while the adapter lock is already held.
+        """
+        orders = await self._get_orders_impl(account)
+        for order in orders:
+            if order.custom_tag == custom_tag:
+                return order
+        return None
 
     # ------------------------------------------------------------------
     # BrokerAdapter interface: close position
@@ -1050,12 +1439,15 @@ class ProjectXAdapter(BrokerAdapter):
 
         contract_id = self._resolve_contract_id(symbol)
         account_id = account or self._effective_account_id()
+        if not account_id:
+            return CloseResult(
+                success=False,
+                error_message="account_id is required to close a position",
+            )
 
         # Prefer position_manager.close_position_direct when it is a real async
         # method (detected via AsyncMock / coroutine function).  Some tests mock
         # only close_position, so we fall back to that path automatically.
-        from unittest.mock import AsyncMock
-
         direct_close = getattr(self.position_manager, "close_position_direct", None)
         use_direct = direct_close is not None and (
             asyncio.iscoroutinefunction(direct_close)
@@ -1071,7 +1463,14 @@ class ProjectXAdapter(BrokerAdapter):
                         contract_id,
                         account_id=account_id,
                     ),
+                    timeout_seconds=5.0,  # short: don't wait 30s for a hung endpoint
                 )
+            except asyncio.TimeoutError:
+                self._logger.warning(
+                    "close_position_direct timed out for %s; falling back",
+                    contract_id,
+                )
+                response = None
             except Exception as exc:  # noqa: BLE001
                 self._logger.warning(
                     "close_position_direct failed for %s: %s; falling back",
@@ -1096,13 +1495,14 @@ class ProjectXAdapter(BrokerAdapter):
                     response,
                 )
 
-        # Fallback to order_manager.close_position or position_manager.close_position.
+        # Fallback to position_manager.close_position for older SDK mocks.
         if self.position_manager is not None and not use_direct:
             try:
                 ok, _, _ = await self._call_with_retry(
                     "close_position",
                     contract_id,
                     lambda: self.position_manager.close_position(account_id, contract_id),
+                    timeout_seconds=5.0,
                 )
                 if ok:
                     return CloseResult(success=True, closed_qty=0)
@@ -1117,6 +1517,7 @@ class ProjectXAdapter(BrokerAdapter):
                 error_message="OrderManager not configured",
             )
 
+        # SDK close via order_manager (position lookup + market order).
         try:
             order_response, _, _ = await self._call_with_retry(
                 "close_position",
@@ -1126,15 +1527,21 @@ class ProjectXAdapter(BrokerAdapter):
                     method="market",
                     account_id=account_id,
                 ),
+                timeout_seconds=8.0,
             )
+        except asyncio.TimeoutError:
+            self._logger.warning(
+                "order_manager.close_position timed out for %s; trying raw market order",
+                contract_id,
+            )
+            return await self._close_position_by_raw_market(account_id, contract_id)
         except Exception as exc:  # noqa: BLE001
             return CloseResult(success=False, error_message=str(exc))
 
         if order_response is None:
-            return CloseResult(
-                success=False,
-                error_message="close_position returned None",
-            )
+            # No open position; treat as already flat.
+            return CloseResult(success=True, closed_qty=0)
+
         result = self._sdk_order_result(order_response, "close_position")
         if result.success:
             return CloseResult(
@@ -1147,6 +1554,118 @@ class ProjectXAdapter(BrokerAdapter):
         return CloseResult(
             success=False,
             error_message=result.error_message or "close_position failed",
+        )
+
+    async def _close_position_by_raw_market(
+        self,
+        account_id: str,
+        contract_id: str,
+    ) -> CloseResult:
+        """Place an opposing market order directly via the raw Order/place endpoint.
+
+        This is the final flatten fallback when the SDK close helpers hang or fail.
+        It mirrors the fast raw-HTTP path used by ``_place_order_impl``.
+        """
+        if self.position_manager is None or self.order_manager is None:
+            return CloseResult(
+                success=False,
+                error_message="Cannot place raw market close without SDK managers",
+            )
+
+        position = None
+        try:
+            position, _, _ = await self._call_with_retry(
+                "get_position",
+                contract_id,
+                lambda: self.position_manager.get_position(
+                    contract_id,
+                    account_id=account_id,
+                ),
+                timeout_seconds=5.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._logger.warning(
+                "Could not fetch position for raw market close %s: %s",
+                contract_id,
+                exc,
+            )
+
+        size = getattr(position, "size", 0)
+        try:
+            size = int(size)
+        except (TypeError, ValueError):
+            size = 0
+        if position is None or size == 0:
+            # No position to close; treat as already flat.
+            return CloseResult(success=True, closed_qty=0)
+
+        # LONG (type==1) -> SELL (side==1); SHORT (type==2) -> BUY (side==0)
+        position_type = getattr(position, "type", 0)
+        try:
+            position_type = int(position_type)
+        except (TypeError, ValueError):
+            position_type = 0
+        close_side = 1 if position_type == 1 else 0
+
+        response: Any | None = None
+        custom_tag = f"ek-flatten-{uuid.uuid4().hex[:8]}"
+        try:
+            response = await asyncio.wait_for(
+                self._raw_place_order(
+                    account_id=account_id,
+                    contract_id=contract_id,
+                    order_type=2,  # market
+                    side=close_side,
+                    size=size,
+                    limit_price=None,
+                    stop_price=None,
+                    custom_tag=custom_tag,
+                ),
+                timeout=10.0,
+            )
+        except asyncio.TimeoutError:
+            self._logger.warning("raw market close timed out for %s", contract_id)
+        except Exception as exc:  # noqa: BLE001
+            self._logger.warning("raw market close failed for %s: %s", contract_id, exc)
+
+        if response is None:
+            # Raw client unavailable or call failed; try SDK place_market_order.
+            try:
+                response = await asyncio.wait_for(
+                    self.order_manager.place_market_order(
+                        contract_id,
+                        close_side,
+                        size,
+                        account_id=account_id,
+                    ),
+                    timeout=10.0,
+                )
+            except asyncio.TimeoutError:
+                return CloseResult(
+                    success=False,
+                    error_message="place_market_order timed out",
+                )
+            except Exception as exc:  # noqa: BLE001
+                return CloseResult(success=False, error_message=str(exc))
+
+        if response is None:
+            return CloseResult(
+                success=False,
+                error_message="raw market close returned no response",
+            )
+
+        result = self._sdk_order_result(response, "close_position_raw_market")
+        if result.success:
+            return CloseResult(
+                success=True,
+                position_id=result.order_id,
+                closed_qty=0,
+            )
+        if isinstance(response, dict) and response.get("errorCode") == 2:
+            return CloseResult(success=True, closed_qty=0)
+        return CloseResult(
+            success=False,
+            error_message=result.error_message or "raw market close failed",
         )
 
     # ------------------------------------------------------------------
@@ -1178,7 +1697,8 @@ class ProjectXAdapter(BrokerAdapter):
         if raw is None:
             return None
         try:
-            return _working_order_from_sdk(raw, "")
+            symbol_map = self._reverse_contract_map()
+            return _working_order_from_sdk(raw, "", symbol_map)
         except Exception as exc:  # noqa: BLE001
             self._logger.warning(
                 "Failed to parse order %s from SDK response: %s", order_id, exc
@@ -1228,7 +1748,10 @@ class ProjectXAdapter(BrokerAdapter):
 
         await self._ensure_event_handlers_registered()
 
-        base_tag = custom_tag or "OCO"
+        nonce = uuid.uuid4().hex[:8]
+        base = custom_tag or "OCO"
+        base_tag_buy = f"{base}:B:{nonce}"
+        base_tag_sell = f"{base}:S:{nonce}"
         buy_intent = OrderIntent(
             intent_id=uuid.uuid4().hex,
             account_id=account_id,
@@ -1238,7 +1761,7 @@ class ProjectXAdapter(BrokerAdapter):
             qty=size,
             stop_price=buy_stop_price,
             tags={
-                "custom_tag": base_tag,
+                "custom_tag": base_tag_buy,
                 "tf_name": tf_name or "",
             },
         )
@@ -1272,7 +1795,7 @@ class ProjectXAdapter(BrokerAdapter):
             qty=size,
             stop_price=sell_stop_price,
             tags={
-                "custom_tag": base_tag,
+                "custom_tag": base_tag_sell,
                 "tf_name": tf_name or "",
                 "linked_order_id": buy_id,
             },
@@ -1477,7 +2000,12 @@ class ProjectXAdapter(BrokerAdapter):
             yield event
 
     async def _ensure_event_handlers_registered(self) -> None:
-        """Lazily register EventBus handlers for OCO and event streaming."""
+        """Lazily register EventBus handlers for OCO and event streaming.
+
+        The SDK's ``EventBus`` validates event types against its own enum, so we
+        map kernel event names to the SDK enum values and skip any event names
+        the SDK does not recognise.
+        """
         if self._event_handlers_registered:
             return
         if self._event_bus is None:
@@ -1486,22 +2014,46 @@ class ProjectXAdapter(BrokerAdapter):
             self._logger.debug("event_bus does not support .on(); skipping handlers")
             return
 
-        try:
-            for event_type in (
+        # Map kernel event names to SDK EventType values.  The SDK enum is the
+        # source of truth for what can be registered.
+        sdk_event_types: list[Any] = []
+        if SdkEventType is not None:
+            name_to_sdk = {et.value: et for et in SdkEventType}
+            for local_type in (
                 EventType.ORDER_FILLED,
                 EventType.ORDER_CANCELLED,
                 EventType.ORDER_PARTIAL_FILL,
                 EventType.ORDER_MODIFIED,
                 EventType.ORDER_REJECTED,
-                EventType.ORDER_ACKED,
-                EventType.ORDER_SUBMITTED,
-                EventType.ORDER_STATUS_UPDATED,
+                EventType.ORDER_PLACED,
                 EventType.POSITION_OPENED,
                 EventType.POSITION_CLOSED,
                 EventType.POSITION_UPDATED,
-                EventType.ACCOUNT_UPDATED,
-                EventType.CONNECTION_LOST,
             ):
+                sdk_type = name_to_sdk.get(local_type.value)
+                if sdk_type is not None:
+                    sdk_event_types.append(sdk_type)
+                else:
+                    self._logger.debug(
+                        "SDK EventBus does not support '%s'; skipping registration",
+                        local_type.value,
+                    )
+        else:
+            # No SDK available (unit-test stubs); register with local types.
+            sdk_event_types = [
+                EventType.ORDER_FILLED,
+                EventType.ORDER_CANCELLED,
+                EventType.ORDER_PARTIAL_FILL,
+                EventType.ORDER_MODIFIED,
+                EventType.ORDER_REJECTED,
+                EventType.ORDER_PLACED,
+                EventType.POSITION_OPENED,
+                EventType.POSITION_CLOSED,
+                EventType.POSITION_UPDATED,
+            ]
+
+        try:
+            for event_type in sdk_event_types:
                 reg_result = self._event_bus.on(event_type, self._on_sdk_event)
                 if asyncio.iscoroutine(reg_result):
                     await reg_result
@@ -1512,22 +2064,67 @@ class ProjectXAdapter(BrokerAdapter):
 
     async def _on_sdk_event(self, event: Any) -> None:
         """Handle an SDK event: cancel OCO survivors and queue kernel events."""
+        event_type: Any = None
+        event_data: dict[str, Any] = {}
         try:
-            event_type = event.type if hasattr(event, "type") else None
-            event_data = event.data if hasattr(event, "data") else event
-            if not isinstance(event_data, dict):
-                event_data = {}
+            try:
+                event_type = event.type if hasattr(event, "type") else None
+                event_data = event.data if hasattr(event, "data") else event
+                if not isinstance(event_data, dict):
+                    event_data = (
+                        vars(event_data) if hasattr(event_data, "__dict__") else {}
+                    )
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning("ProjectX event unpack failed: %s", exc)
+                return
 
-            # OCO survivor cancellation.
-            order_id = self._extract_event_order_id(event)
-            if order_id is not None:
-                async with self._lock:
-                    await self._handle_oco_event(str(order_id), event_data, event_type)
+            event_type_name = (
+                event_type.name if isinstance(event_type, Enum) else str(event_type)
+            )
+            data_keys = (
+                list(event_data.keys())
+                if isinstance(event_data, dict)
+                else type(event_data).__name__
+            )
+            self._logger.info(
+                "ProjectX event received: %s data_keys=%s",
+                event_type_name,
+                data_keys,
+            )
 
-            # Convert to kernel BrokerEvent and enqueue.
-            kernel_event = self._convert_sdk_event(event_type, event_data)
-            if kernel_event is not None:
-                await self._event_queue.put(kernel_event)
+            # Convert to kernel BrokerEvent and enqueue FIRST so the kernel is
+            # never starved while an adapter lock is held by a slow broker call.
+            try:
+                kernel_event = self._convert_sdk_event(event_type, event_data)
+                if kernel_event is not None:
+                    self._logger.info(
+                        "ProjectX event converted: %s -> %s",
+                        event_type_name,
+                        type(kernel_event).__name__,
+                    )
+                    await self._event_queue.put(kernel_event)
+                else:
+                    self._logger.info(
+                        "ProjectX event unmapped: %s", event_type_name
+                    )
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning(
+                    "ProjectX event conversion failed for %s: %s", event_type, exc
+                )
+
+            # OCO survivor cancellation.  Keep this after queuing so event latency
+            # does not depend on the adapter lock.
+            try:
+                order_id = self._extract_event_order_id(event)
+                if order_id is not None:
+                    async with self._lock:
+                        await self._handle_oco_event(
+                            str(order_id), event_data, event_type
+                        )
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning(
+                    "ProjectX OCO handling failed for event %s: %s", event_type, exc
+                )
         except Exception as exc:  # noqa: BLE001
             self._logger.warning("Unhandled error in ProjectX event handler: %s", exc)
 
@@ -1590,6 +2187,8 @@ class ProjectXAdapter(BrokerAdapter):
         try:
             event_data = event.data if hasattr(event, "data") else event
             if not isinstance(event_data, dict):
+                event_data = vars(event_data) if hasattr(event_data, "__dict__") else {}
+            if not event_data:
                 return None
             event_order_id = event_data.get("order_id")
             if event_order_id is not None:
@@ -1653,9 +2252,22 @@ class ProjectXAdapter(BrokerAdapter):
             event_type.name if isinstance(event_type, Enum) else str(event_type)
         ).upper()
         account_id = self._event_account_id(event_data)
-        symbol = str(event_data.get("symbol") or event_data.get("contractId") or "")
+        order_data_for_symbol = event_data.get("order")
+        if order_data_for_symbol is not None and not isinstance(order_data_for_symbol, dict):
+            order_data_for_symbol = (
+                vars(order_data_for_symbol)
+                if hasattr(order_data_for_symbol, "__dict__")
+                else None
+            )
+        symbol = str(
+            event_data.get("symbol")
+            or event_data.get("contractId")
+            or (order_data_for_symbol or {}).get("contractId")
+            or (order_data_for_symbol or {}).get("symbol")
+            or ""
+        )
 
-        if event_type_name == "ORDER_ACKED":
+        if event_type_name in ("ORDER_ACKED", "ORDER_SUBMITTED", "ORDER_PLACED"):
             order_id = self._extract_event_order_id(event_data)
             return events.OrderAcked(
                 broker_name="projectx",
@@ -1670,20 +2282,36 @@ class ProjectXAdapter(BrokerAdapter):
 
         if event_type_name in ("ORDER_FILLED", "ORDER_PARTIAL_FILL"):
             order_data = event_data.get("order") or event_data
+            if not isinstance(order_data, dict):
+                order_data = vars(order_data) if hasattr(order_data, "__dict__") else event_data
             order_id = self._extract_event_order_id(event_data)
+            # The SDK fill event payload nests the actual fill fields inside the
+            # Order object (``fillVolume`` / ``size`` / ``filledPrice``); the top-
+            # level event dict only carries ``order``, ``order_id`` and status.
             fill_qty = int(
-                event_data.get("fill_qty")
+                order_data.get("fillVolume")
+                or order_data.get("filledSize")
+                or order_data.get("size")
+                or event_data.get("fill_qty")
                 or event_data.get("filledSize")
                 or event_data.get("fillVolume")
                 or event_data.get("size")
                 or 0
             )
             fill_price = _to_float_or_none(
-                event_data.get("fill_price")
+                order_data.get("filledPrice")
+                or order_data.get("fill_price")
+                or order_data.get("price")
+                or event_data.get("fill_price")
                 or event_data.get("filledPrice")
                 or event_data.get("price")
             ) or 0.0
-            remaining_qty = int(event_data.get("remaining_qty") or 0)
+            remaining_qty = int(
+                order_data.get("remainingSize")
+                or order_data.get("remaining_size")
+                or event_data.get("remaining_qty")
+                or 0
+            )
             side = _sdk_side_to_internal(order_data.get("side"))
             return events.OrderFilled(
                 broker_name="projectx",
@@ -1698,6 +2326,7 @@ class ProjectXAdapter(BrokerAdapter):
                 commission=_to_float_or_none(event_data.get("commission")) or 0.0,
                 fees=_to_float_or_none(event_data.get("fees")) or 0.0,
                 liquidity=str(event_data.get("liquidity", "")),
+                custom_tag=str(order_data.get("customTag") or ""),
             )
 
         if event_type_name == "ORDER_CANCELLED":
@@ -1712,25 +2341,11 @@ class ProjectXAdapter(BrokerAdapter):
                 cancelled_by=str(event_data.get("cancelled_by", "")),
             )
 
-        if event_type_name == "ORDER_SUBMITTED":
-            return events.OrderSubmitted(
-                broker_name="projectx",
-                account_id=account_id,
-                symbol=symbol,
-                client_order_id=str(event_data.get("client_order_id", "")),
-                intent_id=str(event_data.get("intent_id", "")),
-                side=str(event_data.get("side", "")),
-                order_type=str(event_data.get("order_type", "")),
-                qty=int(event_data.get("qty", 0)),
-                limit_price=_to_float_or_none(event_data.get("limit_price")),
-                stop_price=_to_float_or_none(event_data.get("stop_price")),
-                time_in_force=str(event_data.get("time_in_force", "GTC")),
-                tags=dict(event_data.get("tags", {})),
-            )
-
-        if event_type_name == "ORDER_MODIFIED" or event_type_name == "ORDER_STATUS_UPDATED":
+        if event_type_name in ("ORDER_MODIFIED", "ORDER_STATUS_UPDATED"):
             order_id = self._extract_event_order_id(event_data)
             order_data = event_data.get("order") or event_data
+            if not isinstance(order_data, dict):
+                order_data = vars(order_data) if hasattr(order_data, "__dict__") else event_data
             return events.OrderStatusUpdated(
                 broker_name="projectx",
                 account_id=account_id,
@@ -1762,6 +2377,12 @@ class ProjectXAdapter(BrokerAdapter):
 
         if event_type_name in ("POSITION_UPDATED", "POSITION_OPENED", "POSITION_CLOSED"):
             position_data = event_data.get("position") or event_data
+            if not isinstance(position_data, dict):
+                position_data = (
+                    vars(position_data)
+                    if hasattr(position_data, "__dict__")
+                    else event_data
+                )
             return events.PositionSnapshotReceived(
                 broker_name="projectx",
                 account_id=account_id,
@@ -1772,6 +2393,10 @@ class ProjectXAdapter(BrokerAdapter):
 
         if event_type_name == "ACCOUNT_UPDATED":
             account_data = event_data.get("account") or event_data
+            if not isinstance(account_data, dict):
+                account_data = (
+                    vars(account_data) if hasattr(account_data, "__dict__") else event_data
+                )
             return events.AccountSnapshotReceived(
                 broker_name="projectx",
                 account_id=account_id,

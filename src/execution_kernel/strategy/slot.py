@@ -17,8 +17,16 @@
 #     now use direction.sign so short profits are credited correctly.
 #   - Made abort_flatten_attempt() reset FLATTENING -> WORKING so callers do not
 #     have to mutate _state directly.
-# WHY: Short PnL was direction-inverted, and flatten-failure rollback should be
-#      encapsulated in the slot state machine.
+# 2026-08-10  qa-agent
+#   - Added a None-assertion before reading ``self.side.sign`` during opposite-
+#     side fills so mypy accepts the direction-aware PnL calculation.
+# 2026-08-10  swarm_impl
+#   - Added reentry state tracking (reentry_plan, reentry_count, last_exit_time,
+#     entry_template, pending_reentry) so the kernel can execute ReentryPlan
+#     rules after a stop/target exit.
+#   - Added can_reentry(), record_reentry_attempt(), and clear_reentry() helpers
+#     to enforce max_reentries, cooldown_seconds, and single-in-flight semantics.
+# WHY: EnterPosition carried a ReentryPlan but the kernel never executed it.
 
 """Strategy slot state machine.
 
@@ -30,9 +38,11 @@ entry while an entry is still in flight).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
 
-from execution_kernel.types import Direction, Side
+from execution_kernel.types import Direction, ReentryPlan, Side
 
 
 class SlotState(str):
@@ -60,6 +70,13 @@ class StrategySlot:
     _state: str = SlotState.FLAT
     _pending_actions: int = 0
 
+    # Reentry plan state
+    reentry_plan: ReentryPlan | None = None
+    reentry_count: int = 0
+    last_exit_time: datetime | None = None
+    entry_template: dict[str, Any] = field(default_factory=dict)
+    pending_reentry: bool = False
+
     @property
     def state(self) -> str:
         return self._state
@@ -71,6 +88,42 @@ class StrategySlot:
     @property
     def is_busy(self) -> bool:
         return self._pending_actions > 0
+
+    @property
+    def has_entry_template(self) -> bool:
+        """Return True when the slot carries an entry template for reentry."""
+        return bool(self.entry_template)
+
+    def can_reentry(self, now: datetime | None = None) -> bool:
+        """Return True when a reentry is allowed by plan rules."""
+        plan = self.reentry_plan
+        if plan is None:
+            return False
+        if self.has_position or self.pending_reentry:
+            return False
+        if self.reentry_count >= plan.max_reentries:
+            return False
+        if not self.has_entry_template:
+            return False
+        if plan.cooldown_seconds and self.last_exit_time is not None:
+            now = now or datetime.now(UTC)
+            elapsed = (now - self.last_exit_time).total_seconds()
+            if elapsed < plan.cooldown_seconds:
+                return False
+        return True
+
+    def record_reentry_attempt(self) -> None:
+        """Increment the reentry counter and clear the exit cooldown anchor."""
+        self.reentry_count += 1
+        self.last_exit_time = None
+
+    def clear_reentry(self) -> None:
+        """Clear all reentry state (e.g. on permanent flatten)."""
+        self.reentry_plan = None
+        self.reentry_count = 0
+        self.last_exit_time = None
+        self.entry_template = {}
+        self.pending_reentry = False
 
     def mark_entry_sent(self) -> bool:
         if self._state != SlotState.FLAT:
@@ -104,6 +157,7 @@ class StrategySlot:
                 if self.qty == 0:
                     self.side = None
                     self.avg_entry = 0.0
+                    self.last_exit_time = datetime.now(UTC)
 
         self._pending_actions = max(0, self._pending_actions - 1)
         if self.qty > 0 and self.side is not None:
@@ -127,6 +181,8 @@ class StrategySlot:
         self.avg_entry = 0.0
         self._pending_actions = max(0, self._pending_actions - 1)
         self._state = SlotState.FLAT
+        # Manual flatten cancels any automatic reentry plan.
+        self.clear_reentry()
 
     def can_enter(self) -> bool:
         return self._state == SlotState.FLAT and not self.is_busy

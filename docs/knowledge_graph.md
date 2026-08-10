@@ -84,7 +84,9 @@ flowchart TB
 | `OCORegistry` | `src/execution_kernel/lifecycle/oco_registry.py` | Map orders to their OCO siblings. |
 | `StopSyncEngine` | `src/execution_kernel/lifecycle/stop_sync.py` | Track stop/target plans, emit `StopAction`s on price breaches. |
 | `Reconciler` | `src/execution_kernel/lifecycle/reconciler.py` | Diff internal slots/orders against broker truth. |
+| `ReconcilerActor` | `src/execution_kernel/lifecycle/reconciler_actor.py` | Async actor wrapper for background reconcile tasks. |
 | `EventJournal` | `src/execution_kernel/journal.py` | Append-only JSONL event log + periodic snapshots for restart recovery. |
+| `AccountGroupSync` | `src/execution_kernel/account/group_sync.py` | Synchronize strategy slots across grouped accounts. |
 | `RiskGuard` | `src/execution_kernel/risk/guard.py` | Daily-loss / drawdown / kill-switch logic. |
 | `RiskCapacity` | `src/execution_kernel/risk/capacity.py` | Per-symbol and global contract caps. |
 | `StrategySlot` | `src/execution_kernel/strategy/slot.py` | Per-(account, symbol, tag) state machine: FLAT→ENTERING→WORKING→FLATTENING. |
@@ -114,6 +116,11 @@ flowchart TB
 |-----------|----------|----------------|
 | Static dashboard | `docs/index.html` | GitHub Pages UI polling the Control Plane API. |
 | Burn-in entrypoint | `scripts/run_live.py` | `--dry-run`/`--no-dashboard` flags + `EK_*` env config; live ProjectX via `TradingSuite.create` vs paper dry-run; startup + periodic reconcile; risk caps; kill switch; in-process uvicorn dashboard. |
+| Live burn-in suite | `scripts/live_burnin.py` | 11-phase live order exercise against ProjectX/TopstepX: market/limit/stop/OCO/bracket/scale-in/trailing/reentry/history/reconcile. |
+| Symbol validator | `scripts/validate_symbols.py` | Read-only ProjectX symbol discovery; reports broker contract ids for MNQ/NQ/ES/YM/MES/MYM/M2K/RTY. |
+| Symbol smoke test | `scripts/live_symbol_smoke.py` | Minimal market-entry + flatten test for any supported symbol. |
+| Live diagnostic | `scripts/live_diagnostic.py` | Read-only connectivity/position/order/account check without placing orders. |
+| Manual flatten | `scripts/flatten_account.py` | Per-symbol emergency flatten helper for the configured account. |
 | Burn-in runbook | `docs/live_burnin_runbook.md` | Operators handle live burn-in: env setup, startup/shutdown, reconcile verification, kill switch, comparison protocol vs legacy engines, dedicated-VM migration. |
 | Pages workflow | `.github/workflows/pages.yml` | Deploys `docs/` to GitHub Pages on every push. |
 | Sync script | `scripts/sync-to-github.sh` | Local cron helper to commit + push changes. |
@@ -134,6 +141,9 @@ flowchart TB
 | `ExecutionKernel.on_fill` | records PnL with | `RiskGuard` | Daily-loss kill-switch trips automatically. |
 | `ExecutionKernel` | snapshots state to | `EventJournal` | On restart, replay from snapshot + deltas. |
 | `ExecutionKernel.reconcile` | diffs against | broker adapter positions/orders | Detects `POSITION_QTY`, `MISSING_ORDER`, `GHOST_POSITION`. |
+| `ProjectXAdapter` | places orders via | raw `POST /Order/place` HTTP endpoint | Fallback when SDK `order_manager.place_order` hangs or rejects new fields. |
+| `ProjectXAdapter.close_position` | flattens via | `position_manager.close_position_direct` → `order_manager.close_position` → raw opposing market order | Three-tier fallback for reliable flatten. |
+| `ProjectXAdapter` | resolves symbols via | `contract_map` | Kernel symbols (MNQ) map to broker contract ids (`CON.F.US.MNQ.U26`). |
 | `ControlPlane` | reads/writes | `ExecutionKernel` | Narrow operator facade. |
 | `FastAPI app` | exposes | `ControlPlane` | REST + CORS for dashboard. |
 | Static dashboard | polls | FastAPI `/health`, `/monitor`, `/accounts`, `/wiring` | Updates every 5s. |
@@ -145,8 +155,10 @@ flowchart TB
 |------|-------------------|-------|
 | `src/execution_kernel/kernel.py` | `ExecutionKernel` | `tests/unit/test_kernel_orchestrator.py`, `tests/unit/test_qa_regressions.py` |
 | `src/execution_kernel/account/*.py` | `Account`, `AccountGroup`, `AccountRegistry` | `tests/unit/test_account*.py` |
-| `src/execution_kernel/lifecycle/*.py` | `OrderManager`, `PositionManager`, `FillDetector`, `OCORegistry`, `StopSyncEngine`, `Reconciler` | `tests/unit/test_lifecycle*.py`, `tests/unit/test_reconciler*.py` |
+| `src/execution_kernel/lifecycle/*.py` | `OrderManager`, `PositionManager`, `FillDetector`, `OCORegistry`, `StopSyncEngine`, `Reconciler`, `ReconcilerActor` | `tests/unit/test_lifecycle*.py`, `tests/unit/test_reconciler*.py`, `tests/unit/test_reentry_plan.py`, `tests/unit/test_kernel_stop_actions.py` |
 | `src/execution_kernel/risk/*.py` | `RiskGuard`, `RiskCapacity` | `tests/unit/test_risk*.py` |
+| `scripts/live_burnin.py` | Live burn-in harness | Manual / CI live run |
+| `scripts/validate_symbols.py` | Symbol discovery | Manual validation before adding a new symbol |
 | `src/execution_kernel/strategy/slot.py` | `StrategySlot` | `tests/unit/test_strategy_slot*.py` |
 | `src/execution_kernel/strategy/orb_v5.py` | `OrbV5Adapter` | `tests/unit/test_paper_parity_orb.py` |
 | `src/execution_kernel/strategy/nitro_crt.py` | `NitroCrtAdapter` | `tests/unit/test_paper_parity_crt.py` |
@@ -158,3 +170,8 @@ flowchart TB
 
 - **2026-08-09** — OpenCode created initial knowledge graph covering the
   execution kernel, AkpanBrain mesh, external markets, and dashboard.
+- **2026-08-10** — Kilo updated graph for live burn-in hardening: added
+  `ReconcilerActor`, `AccountGroupSync`, raw-HTTP `ProjectXAdapter` paths,
+  three-tier `close_position` fallback, `contract_map` symbol resolution,
+  and new operational scripts (`live_burnin.py`, `validate_symbols.py`,
+  `live_symbol_smoke.py`, `live_diagnostic.py`, `flatten_account.py`).

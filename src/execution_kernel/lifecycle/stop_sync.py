@@ -6,6 +6,11 @@
 #     masked by previous triggers.
 #   - Added reduce_only to StopAction so downstream order placement can enforce
 #     reduce-only semantics.
+# 2026-08-10  qa-agent
+#   - Renamed loop variables in ``step_stops`` from ``level`` to ``slevel`` /
+#     ``tlevel`` so mypy no longer confuses ``StopLevel`` and ``TargetLevel``.
+#   - Moved inline trailing-price comments above the dataclass fields to satisfy
+#     the 100-character line-length limit.
 # WHY: Hardening review found that replacing a stop/target plan could leave
 #      stale trigger flags and that emitted stop actions lacked reduce-only
 #      metadata required by OCO/order placement.

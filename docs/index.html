@@ -8,8 +8,19 @@
   - Added basic duplicate-error suppression so a failed API endpoint does not flood
     the event log every 5 seconds.
   - Added a Clear Log button.
-WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while reporting
-     larger missing CRUD/WebSocket/positions gaps to the user.
+2026-08-10  kilo
+  - Added full dashboard CRUD for accounts (create/delete), credentials
+    (set/rotate/list/delete), and strategy wiring (hook/unhook/enable/disable).
+  - Added per-account kill switch controls alongside the global kill switch.
+  - Exposed account max_contracts and daily_loss_limit in the accounts table.
+  - Wired all dashboard actions to the existing REST control plane endpoints.
+2026-08-10  swarm_impl
+  - Updated global and per-account kill-switch handlers to report the number of
+    slots flattened by the control plane response.
+WHY: The prior dashboard was read-only and did not satisfy the user's dashboard
+     specification. Operators must be able to add accounts, rotate API keys,
+     hook/unhook strategies, and kill individual accounts from the UI. The kill
+     switch must flatten live exposure and confirm the count in the event log.
 -->
 <!DOCTYPE html>
 <html lang="en">
@@ -57,14 +68,15 @@ WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while report
       align-items: center;
       gap: 0.5rem;
     }
-    input[type="text"] {
+    input[type="text"], input[type="number"], select {
       background: var(--panel);
       border: 1px solid var(--border);
       color: var(--text);
       padding: 0.4rem 0.6rem;
       border-radius: 4px;
-      min-width: 260px;
+      min-width: 120px;
     }
+    input[type="text"].wide { min-width: 260px; }
     button {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -77,10 +89,13 @@ WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while report
     button:hover { background: #2c3a47; }
     button.danger { border-color: var(--danger); color: var(--danger); }
     button.danger:hover { background: #3a1f1f; }
+    button.ok { border-color: var(--ok); color: var(--ok); }
+    button.ok:hover { background: #1f3a1f; }
+    button.warn { border-color: var(--warn); color: var(--warn); }
     main {
       padding: 1.5rem 2rem;
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
       gap: 1.5rem;
     }
     .card {
@@ -135,7 +150,11 @@ WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while report
     .log-entry { font-size: 0.85rem; margin-bottom: 0.3rem; }
     .log-entry.error { color: var(--danger); }
     .log-entry.warn { color: var(--warn); }
-    .actions { display: flex; gap: 0.5rem; margin-top: 0.75rem; }
+    .actions { display: flex; gap: 0.5rem; margin-top: 0.75rem; flex-wrap: wrap; }
+    .form-row { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 0.5rem; flex-wrap: wrap; }
+    .form-row label { color: var(--muted); font-size: 0.85rem; min-width: 80px; }
+    .form-row input, .form-row select { flex: 1; min-width: 120px; }
+    .small { font-size: 0.8rem; color: var(--muted); }
   </style>
 </head>
 <body>
@@ -143,7 +162,7 @@ WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while report
     <h1>Execution Kernel Dashboard</h1>
     <div class="config">
       <label for="apiUrl">API URL</label>
-      <input id="apiUrl" type="text" placeholder="http://localhost:8000" />
+      <input id="apiUrl" type="text" class="wide" placeholder="http://localhost:8000" />
       <button id="saveUrl">Save</button>
       <button id="refreshNow">Refresh</button>
       <button id="clearLog">Clear Log</button>
@@ -159,21 +178,58 @@ WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while report
     </section>
 
     <section class="card">
-      <h2>Kill Switch</h2>
+      <h2>Global Kill Switch</h2>
       <div class="row"><span class="label">Status</span><span class="value" id="killStatus">—</span></div>
       <div class="row"><span class="label">Daily Realized Loss</span><span class="value" id="dailyLoss">—</span></div>
       <div class="row"><span class="label">Equity</span><span class="value" id="equity">—</span></div>
       <div class="actions">
-        <button id="activateKs" class="danger">Activate</button>
-        <button id="resetKs">Reset</button>
+        <button id="activateKs" class="danger">Activate Global</button>
+        <button id="resetKs" class="ok">Reset Global</button>
       </div>
+    </section>
+
+    <section class="card">
+      <h2>Add Account</h2>
+      <div class="form-row"><label>Account ID</label><input id="accId" type="text" placeholder="topstep-50k" /></div>
+      <div class="form-row"><label>Name</label><input id="accName" type="text" placeholder="My Topstep 50k" /></div>
+      <div class="form-row"><label>Broker</label><input id="accBroker" type="text" placeholder="projectx" /></div>
+      <div class="form-row"><label>Creds Ref</label><input id="accCreds" type="text" placeholder="default" /></div>
+      <div class="form-row"><label>Max Contracts</label><input id="accMax" type="number" min="0" value="0" /></div>
+      <div class="form-row"><label>Daily Loss Limit</label><input id="accLoss" type="number" min="0" step="0.01" value="0" /></div>
+      <div class="actions"><button id="createAcc" class="ok">Create Account</button></div>
     </section>
 
     <section class="card">
       <h2>Accounts</h2>
       <table>
-        <thead><tr><th>ID</th><th>Name</th><th>Broker</th><th>Adapter</th></tr></thead>
-        <tbody id="accountsBody"><tr><td colspan="4" class="empty">No accounts</td></tr></tbody>
+        <thead><tr><th>ID</th><th>Name</th><th>Broker</th><th>Max</th><th>Loss Lim</th><th>Kill</th><th>Actions</th></tr></thead>
+        <tbody id="accountsBody"><tr><td colspan="7" class="empty">No accounts</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Credentials</h2>
+      <div class="form-row"><label>Account</label><select id="credAccount"><option value="">— select —</option></select></div>
+      <div class="form-row"><label>Name</label><input id="credName" type="text" placeholder="api-key" /></div>
+      <div class="form-row"><label>Secret</label><input id="credSecret" type="text" placeholder="secret or token" /></div>
+      <div class="actions">
+        <button id="setCred" class="ok">Set / Rotate</button>
+      </div>
+      <table style="margin-top:0.75rem">
+        <thead><tr><th>Account</th><th>Name</th><th>Secret</th><th>Actions</th></tr></thead>
+        <tbody id="credsBody"><tr><td colspan="4" class="empty">No credentials</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Strategy Wiring</h2>
+      <div class="form-row"><label>Strategy</label><input id="wireStrategy" type="text" placeholder="ORB_V5" /></div>
+      <div class="form-row"><label>Account</label><select id="wireAccount"><option value="">— select —</option></select></div>
+      <div class="form-row"><label>Symbol</label><input id="wireSymbol" type="text" placeholder="NQ" /></div>
+      <div class="actions"><button id="hookWire" class="ok">Hook</button></div>
+      <table style="margin-top:0.75rem">
+        <thead><tr><th>Strategy</th><th>Account</th><th>Symbol</th><th>Enabled</th><th>Actions</th></tr></thead>
+        <tbody id="wiringBody"><tr><td colspan="5" class="empty">No wiring</td></tr></tbody>
       </table>
     </section>
 
@@ -182,14 +238,6 @@ WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while report
       <table>
         <thead><tr><th>Slot</th><th>State</th><th>Side</th><th>Qty</th><th>Avg Entry</th></tr></thead>
         <tbody id="slotsBody"><tr><td colspan="5" class="empty">No slots</td></tr></tbody>
-      </table>
-    </section>
-
-    <section class="card">
-      <h2>Wiring</h2>
-      <table>
-        <thead><tr><th>Strategy</th><th>Account</th><th>Symbol</th><th>Enabled</th></tr></thead>
-        <tbody id="wiringBody"><tr><td colspan="4" class="empty">No wiring</td></tr></tbody>
       </table>
     </section>
 
@@ -205,7 +253,7 @@ WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while report
     document.getElementById('apiUrl').value = apiUrl;
 
     const logEl = document.getElementById('log');
-    const lastErrors = new Map(); // endpoint -> last error message + timestamp
+    const lastErrors = new Map();
     function log(msg, type = 'info') {
       const entry = document.createElement('div');
       entry.className = `log-entry ${type}`;
@@ -251,12 +299,68 @@ WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while report
         opts.body = JSON.stringify(body);
       }
       const res = await fetch(`${apiUrl}${path}`, opts);
-      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+      if (!res.ok) {
+        const txt = await res.text().catch(() => res.statusText);
+        throw new Error(`${res.status} ${res.statusText}: ${txt}`);
+      }
       return res.json();
     }
 
     function badge(text, cls) {
-      return `<span class="badge ${cls}">${text}</span>`;
+      return `<span class="badge ${cls}">${escapeHtml(text)}</span>`;
+    }
+
+    let lastAccounts = [];
+    let lastWiring = [];
+
+    function populateSelects() {
+      const cred = document.getElementById('credAccount');
+      const wire = document.getElementById('wireAccount');
+      const curCred = cred.value;
+      const curWire = wire.value;
+      cred.innerHTML = '<option value="">— select —</option>';
+      wire.innerHTML = '<option value="">— select —</option>';
+      for (const a of lastAccounts) {
+        const opt1 = document.createElement('option');
+        opt1.value = a.account_id;
+        opt1.textContent = `${a.account_id} (${a.name || a.broker || 'no broker'})`;
+        cred.appendChild(opt1);
+        const opt2 = document.createElement('option');
+        opt2.value = a.account_id;
+        opt2.textContent = opt1.textContent;
+        wire.appendChild(opt2);
+      }
+      cred.value = lastAccounts.some(a => a.account_id === curCred) ? curCred : '';
+      wire.value = lastAccounts.some(a => a.account_id === curWire) ? curWire : '';
+    }
+
+    async function refreshCredentials() {
+      const tbody = document.getElementById('credsBody');
+      const rows = [];
+      for (const a of lastAccounts) {
+        try {
+          const creds = await api('GET', `/credentials/${encodeURIComponent(a.account_id)}`);
+          for (const c of creds) {
+            rows.push({
+              account_id: a.account_id,
+              name: c.name,
+              masked: c.masked || '***',
+            });
+          }
+        } catch (err) {
+          if (shouldLogError(`/credentials/${a.account_id}`, err.message)) {
+            log(`Credentials list failed for ${a.account_id}: ${err.message}`, 'error');
+          }
+        }
+      }
+      setHtml('credsBody', rows.length
+        ? rows.map(r => `<tr>
+            <td>${escapeHtml(r.account_id)}</td>
+            <td>${escapeHtml(r.name)}</td>
+            <td>${escapeHtml(r.masked)}</td>
+            <td><button class="danger" onclick="deleteCredential('${escapeHtml(r.account_id)}','${escapeHtml(r.name)}')">Delete</button></td>
+          </tr>`).join('')
+        : '<tr><td colspan="4" class="empty">No credentials</td></tr>');
     }
 
     async function refresh() {
@@ -278,25 +382,105 @@ WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while report
         setText('dailyLoss', fmtNum(monitor.daily_realized_loss));
         setText('equity', fmtNum(monitor.equity));
 
-        const accounts = monitor.accounts || [];
-        setHtml('accountsBody', accounts.length
-          ? accounts.map(a => `<tr><td>${escapeHtml(a.account_id)}</td><td>${escapeHtml(a.name)}</td><td>${escapeHtml(a.broker)}</td><td>${a.adapter ? 'yes' : 'no'}</td></tr>`).join('')
-          : '<tr><td colspan="4" class="empty">No accounts</td></tr>');
+        lastAccounts = monitor.accounts || [];
+        setHtml('accountsBody', lastAccounts.length
+          ? lastAccounts.map(a => `<tr>
+              <td>${escapeHtml(a.account_id)}</td>
+              <td>${escapeHtml(a.name)}</td>
+              <td>${escapeHtml(a.broker)}</td>
+              <td>${escapeHtml(a.max_contracts)}</td>
+              <td>${fmtNum(a.daily_loss_limit)}</td>
+              <td>${a.kill_switch_active ? badge('ACTIVE', 'danger') : badge('ok', 'ok')}</td>
+              <td>
+                <button class="${a.kill_switch_active ? 'ok' : 'danger'}" onclick="toggleAccountKill('${escapeHtml(a.account_id)}', ${!a.kill_switch_active})">${a.kill_switch_active ? 'Reset' : 'Kill'}</button>
+                <button class="danger" onclick="deleteAccount('${escapeHtml(a.account_id)}')">Delete</button>
+              </td>
+            </tr>`).join('')
+          : '<tr><td colspan="7" class="empty">No accounts</td></tr>');
+        populateSelects();
 
         const slots = monitor.slots || [];
         setHtml('slotsBody', slots.length
           ? slots.map(s => `<tr><td>${escapeHtml(s.slot_id)}</td><td>${escapeHtml(s.state)}</td><td>${escapeHtml(s.side || '-')}</td><td>${escapeHtml(s.qty)}</td><td>${fmtNum(s.avg_entry)}</td></tr>`).join('')
           : '<tr><td colspan="5" class="empty">No slots</td></tr>');
 
-        const wiring = monitor.wiring || [];
-        setHtml('wiringBody', wiring.length
-          ? wiring.map(w => `<tr><td>${escapeHtml(w.strategy_tag)}</td><td>${escapeHtml(w.account_id)}</td><td>${escapeHtml(w.symbol)}</td><td>${w.enabled ? 'yes' : 'no'}</td></tr>`).join('')
-          : '<tr><td colspan="4" class="empty">No wiring</td></tr>');
+        lastWiring = monitor.wiring || [];
+        setHtml('wiringBody', lastWiring.length
+          ? lastWiring.map(w => `<tr>
+              <td>${escapeHtml(w.strategy_tag)}</td>
+              <td>${escapeHtml(w.account_id)}</td>
+              <td>${escapeHtml(w.symbol)}</td>
+              <td>${w.enabled ? badge('yes', 'ok') : badge('no', 'warn')}</td>
+              <td>
+                <button class="${w.enabled ? 'warn' : 'ok'}" onclick="setEnabled('${escapeHtml(w.strategy_tag)}','${escapeHtml(w.account_id)}','${escapeHtml(w.symbol)}', ${!w.enabled})">${w.enabled ? 'Disable' : 'Enable'}</button>
+                <button class="danger" onclick="unhook('${escapeHtml(w.strategy_tag)}','${escapeHtml(w.account_id)}','${escapeHtml(w.symbol)}')">Unhook</button>
+              </td>
+            </tr>`).join('')
+          : '<tr><td colspan="5" class="empty">No wiring</td></tr>');
+
+        await refreshCredentials();
       } catch (err) {
         const msg = `Monitor fetch failed: ${err.message}`;
         if (shouldLogError('/monitor', msg)) log(msg, 'error');
       }
     }
+
+    window.toggleAccountKill = async (accountId, active) => {
+      try {
+        const path = active
+          ? `/killswitch/activate/${encodeURIComponent(accountId)}`
+          : `/killswitch/reset/${encodeURIComponent(accountId)}`;
+        const res = await api('POST', path);
+        const flattened = Array.isArray(res.flattened) ? res.flattened.length : 0;
+        log(`Account ${accountId} kill switch ${active ? 'activated' : 'reset'}${flattened ? ` (${flattened} slot${flattened === 1 ? '' : 's'} flattened)` : ''}`);
+        refresh();
+      } catch (err) {
+        log(`Account kill switch failed: ${err.message}`, 'error');
+      }
+    };
+
+    window.deleteAccount = async (accountId) => {
+      if (!confirm(`Delete account ${accountId}?`)) return;
+      try {
+        await api('DELETE', `/accounts/${encodeURIComponent(accountId)}`);
+        log(`Deleted account ${accountId}`);
+        refresh();
+      } catch (err) {
+        log(`Delete account failed: ${err.message}`, 'error');
+      }
+    };
+
+    window.deleteCredential = async (accountId, name) => {
+      if (!confirm(`Delete credential ${name} for ${accountId}?`)) return;
+      try {
+        await api('DELETE', `/credentials/${encodeURIComponent(accountId)}/${encodeURIComponent(name)}`);
+        log(`Deleted credential ${name} for ${accountId}`);
+        refresh();
+      } catch (err) {
+        log(`Delete credential failed: ${err.message}`, 'error');
+      }
+    };
+
+    window.setEnabled = async (strategyTag, accountId, symbol, enabled) => {
+      try {
+        await api('PATCH', `/wiring/${encodeURIComponent(strategyTag)}/${encodeURIComponent(accountId)}/${encodeURIComponent(symbol)}?enabled=${enabled}`);
+        log(`${enabled ? 'Enabled' : 'Disabled'} ${strategyTag} on ${accountId}:${symbol}`);
+        refresh();
+      } catch (err) {
+        log(`Enable/disable failed: ${err.message}`, 'error');
+      }
+    };
+
+    window.unhook = async (strategyTag, accountId, symbol) => {
+      if (!confirm(`Unhook ${strategyTag} from ${accountId}:${symbol}?`)) return;
+      try {
+        await api('DELETE', `/wiring/${encodeURIComponent(strategyTag)}/${encodeURIComponent(accountId)}/${encodeURIComponent(symbol)}`);
+        log(`Unhooked ${strategyTag} from ${accountId}:${symbol}`);
+        refresh();
+      } catch (err) {
+        log(`Unhook failed: ${err.message}`, 'error');
+      }
+    };
 
     document.getElementById('saveUrl').addEventListener('click', () => {
       apiUrl = document.getElementById('apiUrl').value.trim() || DEFAULT_API;
@@ -309,21 +493,65 @@ WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while report
 
     document.getElementById('activateKs').addEventListener('click', async () => {
       try {
-        await api('POST', '/killswitch/activate');
-        log('Kill switch activated');
+        const res = await api('POST', '/killswitch/activate');
+        const flattened = Array.isArray(res.flattened) ? res.flattened.length : 0;
+        log(`Global kill switch activated${flattened ? ` (${flattened} slot${flattened === 1 ? '' : 's'} flattened)` : ''}`);
         refresh();
-      } catch (err) {
-        log(`Activate failed: ${err.message}`, 'error');
       }
+      catch (err) { log(`Activate failed: ${err.message}`, 'error'); }
     });
 
     document.getElementById('resetKs').addEventListener('click', async () => {
+      try { await api('POST', '/killswitch/reset'); log('Global kill switch reset'); refresh(); }
+      catch (err) { log(`Reset failed: ${err.message}`, 'error'); }
+    });
+
+    document.getElementById('createAcc').addEventListener('click', async () => {
+      const body = {
+        account_id: document.getElementById('accId').value.trim(),
+        name: document.getElementById('accName').value.trim(),
+        broker: document.getElementById('accBroker').value.trim(),
+        credentials_ref: document.getElementById('accCreds').value.trim(),
+        max_contracts: parseInt(document.getElementById('accMax').value, 10) || 0,
+        daily_loss_limit: parseFloat(document.getElementById('accLoss').value) || 0,
+      };
+      if (!body.account_id) return log('Account ID is required', 'error');
       try {
-        await api('POST', '/killswitch/reset');
-        log('Kill switch reset');
+        await api('POST', '/accounts', body);
+        log(`Created account ${body.account_id}`);
+        ['accId','accName','accBroker','accCreds'].forEach(id => document.getElementById(id).value = '');
         refresh();
       } catch (err) {
-        log(`Reset failed: ${err.message}`, 'error');
+        log(`Create account failed: ${err.message}`, 'error');
+      }
+    });
+
+    document.getElementById('setCred').addEventListener('click', async () => {
+      const account_id = document.getElementById('credAccount').value;
+      const name = document.getElementById('credName').value.trim();
+      const secret = document.getElementById('credSecret').value;
+      if (!account_id || !name || !secret) return log('Account, name, and secret are required', 'error');
+      try {
+        await api('POST', '/credentials', { account_id, name, secret });
+        log(`Set credential ${name} for ${account_id}`);
+        document.getElementById('credSecret').value = '';
+        refresh();
+      } catch (err) {
+        log(`Set credential failed: ${err.message}`, 'error');
+      }
+    });
+
+    document.getElementById('hookWire').addEventListener('click', async () => {
+      const strategy_tag = document.getElementById('wireStrategy').value.trim();
+      const account_id = document.getElementById('wireAccount').value;
+      const symbol = document.getElementById('wireSymbol').value.trim().toUpperCase();
+      if (!strategy_tag || !account_id || !symbol) return log('Strategy, account, and symbol are required', 'error');
+      try {
+        await api('POST', '/wiring', { strategy_tag, account_id, symbol });
+        log(`Hooked ${strategy_tag} to ${account_id}:${symbol}`);
+        refresh();
+      } catch (err) {
+        log(`Hook failed: ${err.message}`, 'error');
       }
     });
 

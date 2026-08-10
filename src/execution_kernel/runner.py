@@ -6,6 +6,10 @@
 #     fill/position events back into the kernel.
 #   - Supports two feed sources: a live MarketDataAdapter (ProjectXFeedAdapter)
 #     and a packaged BarFeeder that replays historical bars from a list.
+# 2026-08-10  qa-agent
+#   - Added a None-guard for ``StrategyPort`` in ``_dispatch`` and replaced the
+#     bare ``try/except/pass`` in the shutdown path with
+#     ``contextlib.suppress`` for cleaner lint/type checking.
 # WHY: Phase 8/9 paper parity — a single runner must replace the legacy v5 /
 #      Nitro "orchestration loop" wiring broker, feed, strategy, kernel.
 

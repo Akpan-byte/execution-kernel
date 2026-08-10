@@ -217,6 +217,6 @@ def test_control_plane_account_lifecycle_over_e2e_kernel() -> None:
     ids = {a["account_id"] for a in plane.list_accounts()}
     assert "extra" not in ids
 
-    ks = plane.activate_kill_switch()
+    ks = asyncio.run(plane.activate_kill_switch())
     assert ks["kill_switch"] is True
     plane.reset_kill_switch()

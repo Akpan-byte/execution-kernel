@@ -3,6 +3,12 @@
 #   - Created pyproject.toml for the execution_kernel package.
 #   - Configured src/ layout, Python 3.12 requirement, optional orjson,
 #     and dev dependencies for pytest, mypy, and ruff.
+# 2026-08-10  qa-agent
+#   - Added a per-file ignore for pydocstyle (D) rules under ``tests/`` so the
+#     lint harness focuses on code quality rather than test docstrings.
+#   - Expanded ``[project.optional-dependencies].dev`` to include the packages
+#     required by the unit tests (fastapi, pydantic, cryptography, hypothesis,
+#     pytest-anyio, project-x-py).
 # WHY: Phase 0 deliverable — establish a reproducible build/test/lint harness
 #      before implementing the kernel modules.
 
@@ -36,8 +42,14 @@ orjson = ["orjson>=3.9"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
+    "pytest-anyio>=0.0",
     "mypy>=1.8",
     "ruff>=0.3.0",
+    "hypothesis>=6.0",
+    "fastapi>=0.110",
+    "pydantic>=2.0",
+    "cryptography>=42.0",
+    "project-x-py>=3.5",
 ]
 
 [project.urls]

@@ -10,8 +10,18 @@
 #   - Added security-focused tests: store/key file permissions are 0o600,
 #     insecure key-file permissions raise PermissionError, rotate endpoint uses
 #     request body (not query params), and account deletion purges credentials.
+# 2026-08-10  swarm_impl
+#   - Updated kill-switch facade tests to await the now-async activate methods.
+#   - Added tests verifying global and per-account kill switches flatten open
+#     positions through the facade and the FastAPI control-plane endpoints.
+# 2026-08-10  kilo
+#   - Added dashboard-critical endpoint tests: successful account deletion,
+#     credential overwrite via the dashboard's Set/Rotate path (POST
+#     /credentials), unhook wiring 404, and per-account kill-switch flattening
+#     through the REST surface.
 # WHY: Phase 10 — the dashboard surface must be covered before operators rely
-#      on it.
+#      on it. Kill switch must flatten live exposure, so tests verify the full
+#      flow from API -> ControlPlane -> ExecutionKernel -> broker close.
 
 """Tests for the Phase 10 control plane (facade + FastAPI surface)."""
 
@@ -30,9 +40,44 @@ from execution_kernel.control_plane import build_control_plane
 from execution_kernel.control_plane.api import build_control_plane_app
 from execution_kernel.control_plane.credentials import CredentialStore
 from execution_kernel.kernel import ExecutionKernel
+from execution_kernel.strategy.slot import SlotState
+from execution_kernel.types import (
+    CancelResult,
+    CloseResult,
+    ModifyResult,
+    OrderResult,
+    PositionSnapshot,
+    Side,
+)
 
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
+
+
+class FakeAdapter:
+    """Minimal broker adapter double for kill-switch flatten tests."""
+
+    def __init__(self) -> None:
+        self.closes: list[tuple[str, str]] = []
+
+    async def place_order(self, intent: Any) -> OrderResult:
+        return OrderResult(success=True, order_id="o1")
+
+    async def cancel_order(self, order_id: str) -> CancelResult:
+        return CancelResult(success=True, order_id=order_id)
+
+    async def modify_order(self, order_id: str, update: Any) -> ModifyResult:
+        return ModifyResult(success=True, order_id=order_id)
+
+    async def get_positions(self, account: str) -> list[PositionSnapshot]:
+        return []
+
+    async def get_orders(self, account: str) -> list[Any]:
+        return []
+
+    async def close_position(self, account: str, symbol: str) -> CloseResult:
+        self.closes.append((account, symbol))
+        return CloseResult(success=True, closed_qty=1)
 
 
 @pytest.fixture()
@@ -156,14 +201,113 @@ class TestControlPlane:
         plane.delete_account("acct-1")
         assert plane.list_credentials("acct-1") == []
 
-    def test_kill_switch_blocks_entries(self, plane: Any, kernel: ExecutionKernel) -> None:
+    @pytest.mark.anyio
+    async def test_kill_switch_blocks_entries(
+        self, plane: Any, kernel: ExecutionKernel
+    ) -> None:
         """The kill switch blocks pre-order checks until reset."""
         assert not kernel.risk_guard.kill_switch_active
-        plane.activate_kill_switch()
+        await plane.activate_kill_switch()
         assert kernel.risk_guard.kill_switch_active
         assert kernel.risk_guard.check_pre_order()[0] is False
         plane.reset_kill_switch()
         assert kernel.risk_guard.check_pre_order()[0] is True
+
+    @pytest.mark.anyio
+    async def test_account_kill_switch_blocks_entries(
+        self, plane: Any, kernel: ExecutionKernel
+    ) -> None:
+        """Per-account kill switch blocks entries for that account only."""
+        from execution_kernel.broker.paper import PaperBrokerAdapter
+
+        plane.create_account("acct-killed", "Killed", "paper")
+        plane.create_account("acct-live", "Live", "paper")
+        kernel.registry.bind_adapter("acct-killed", PaperBrokerAdapter())
+        kernel.registry.bind_adapter("acct-live", PaperBrokerAdapter())
+
+        assert (await plane.activate_account_kill_switch("acct-killed"))["ok"]
+        killed_account = kernel.registry.get_account("acct-killed")
+        assert killed_account is not None
+        assert killed_account.kill_switch_active
+        live_account = kernel.registry.get_account("acct-live")
+        assert live_account is not None
+        assert not live_account.kill_switch_active
+
+        assert not (await plane.activate_account_kill_switch("missing-account"))["ok"]
+
+    @pytest.mark.anyio
+    async def test_global_kill_switch_flattens_open_positions(
+        self, plane: Any, kernel: ExecutionKernel
+    ) -> None:
+        """Activating the global kill switch flattens every open slot."""
+        plane.create_account("acct-1", "Demo", "paper")
+        adapter = FakeAdapter()
+        kernel.registry.bind_adapter("acct-1", adapter)
+
+        slot = kernel.ensure_slot("acct-1", "NQ", "ORB_V5")
+        slot.mark_entry_sent()
+        slot.mark_entry_acked(Side.BUY, 2, 100.0)
+        assert slot.has_position
+
+        result = await plane.activate_kill_switch()
+        assert result["ok"]
+        assert result["kill_switch"] is True
+        assert result["scope"] == "global"
+        assert len(result["flattened"]) == 1
+        assert result["flattened"][0]["ok"]
+        assert adapter.closes == [("acct-1", "NQ")]
+        assert slot.state == SlotState.FLAT
+
+    @pytest.mark.anyio
+    async def test_account_kill_switch_flattens_only_target_account(
+        self, plane: Any, kernel: ExecutionKernel
+    ) -> None:
+        """Per-account kill switch flattens only that account's positions."""
+        plane.create_account("acct-a", "A", "paper")
+        plane.create_account("acct-b", "B", "paper")
+        adapter_a = FakeAdapter()
+        adapter_b = FakeAdapter()
+        kernel.registry.bind_adapter("acct-a", adapter_a)
+        kernel.registry.bind_adapter("acct-b", adapter_b)
+
+        slot_a = kernel.ensure_slot("acct-a", "NQ", "ORB_V5")
+        slot_a.mark_entry_sent()
+        slot_a.mark_entry_acked(Side.BUY, 1, 100.0)
+        slot_b = kernel.ensure_slot("acct-b", "NQ", "ORB_V5")
+        slot_b.mark_entry_sent()
+        slot_b.mark_entry_acked(Side.BUY, 1, 100.0)
+
+        result = await plane.activate_account_kill_switch("acct-a")
+        assert result["ok"]
+        assert result["flattened"][0]["slot"] == slot_a.slot_id
+        assert adapter_a.closes == [("acct-a", "NQ")]
+        assert adapter_b.closes == []
+        assert slot_a.state == SlotState.FLAT
+        assert slot_b.state == SlotState.WORKING
+
+    def test_account_kill_switch_endpoints(self) -> None:
+        """Per-account kill switch can be toggled over HTTP."""
+        # Local imports avoid failing collection when fastapi is absent.
+        from execution_kernel.config import KernelConfig
+        from execution_kernel.control_plane import build_control_plane
+        from execution_kernel.control_plane.api import build_control_plane_app
+        from execution_kernel.kernel import ExecutionKernel
+
+        kernel = ExecutionKernel(config=KernelConfig(data_dir=Path(".")), kernel_id="ks-test")
+        plane = build_control_plane(kernel, Path("."))
+        plane.create_account("acct-1")
+        client = TestClient(build_control_plane_app(plane))
+
+        on = client.post("/killswitch/activate/acct-1")
+        assert on.status_code == 200 and on.json()["kill_switch"] is True
+        assert on.json()["scope"] == "account"
+        snap = client.get("/monitor").json()
+        account = next(a for a in snap["accounts"] if a["account_id"] == "acct-1")
+        assert account["kill_switch_active"] is True
+
+        off = client.post("/killswitch/reset/acct-1")
+        assert off.status_code == 200 and off.json()["kill_switch"] is False
+        assert client.post("/killswitch/activate/missing").status_code == 404
 
     def test_wiring_hook_unhook_enable(self, plane: Any) -> None:
         """Wiring can be hooked, disabled (kept), and unhooked."""
@@ -232,6 +376,26 @@ class TestApi:
         """Kill switch activate/reset round-trips over HTTP."""
         assert self.client.post("/killswitch/activate").json()["kill_switch"] is True
         assert self.client.post("/killswitch/reset").json()["kill_switch"] is False
+
+    def test_kill_switch_endpoint_flattens_positions(self, kernel: ExecutionKernel) -> None:
+        """The activate endpoint returns flattened slots when positions exist."""
+        self.client.post("/accounts", json={"account_id": "acct-1", "broker": "paper"})
+        adapter = FakeAdapter()
+        kernel.registry.bind_adapter("acct-1", adapter)
+
+        slot = kernel.ensure_slot("acct-1", "NQ", "ORB_V5")
+        slot.mark_entry_sent()
+        slot.mark_entry_acked(Side.BUY, 2, 100.0)
+
+        resp = self.client.post("/killswitch/activate")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["kill_switch"] is True
+        assert body["scope"] == "global"
+        assert len(body["flattened"]) == 1
+        assert body["flattened"][0]["slot"] == slot.slot_id
+        assert adapter.closes == [("acct-1", "NQ")]
+        assert slot.state == SlotState.FLAT
 
     def test_credential_set_and_masked_list(self) -> None:
         """Credentials set over HTTP list back masked."""
@@ -302,6 +466,63 @@ class TestApi:
         self.client.post("/accounts", json={"account_id": "acct-1"})
         snap = self.client.get("/monitor").json()
         assert snap["kernel_id"] == kernel.kernel_id
+
+    def test_account_delete_endpoint_success(self) -> None:
+        """Account deletion succeeds over HTTP and removes it from monitor."""
+        self.client.post("/accounts", json={"account_id": "acct-1", "name": "Demo"})
+        delete = self.client.delete("/accounts/acct-1")
+        assert delete.status_code == 200 and delete.json()["ok"]
+        assert self.client.get("/accounts").json() == []
+        snap = self.client.get("/monitor").json()
+        assert not any(a["account_id"] == "acct-1" for a in snap["accounts"])
+
+    def test_credential_set_overwrites_existing(self) -> None:
+        """The dashboard's Set/Rotate button overwrites an existing credential."""
+        self.client.post(
+            "/credentials", json={"account_id": "acct-1", "name": "api_key", "secret": "v1"}
+        )
+        overwrite = self.client.post(
+            "/credentials", json={"account_id": "acct-1", "name": "api_key", "secret": "v2"}
+        )
+        assert overwrite.status_code == 200 and overwrite.json()["ok"]
+        listed = self.client.get("/credentials/acct-1").json()
+        assert len(listed) == 1
+        assert "v1" not in listed[0]["masked"] and "v2" not in listed[0]["masked"]
+
+    def test_unhook_wiring_endpoint_404(self) -> None:
+        """Unhooking a non-existent wiring returns 404."""
+        assert self.client.delete("/wiring/ORB_V5/acct-1/NQ").status_code == 404
+
+    def test_account_kill_switch_endpoint_flattens_positions(
+        self, kernel: ExecutionKernel
+    ) -> None:
+        """Per-account activate endpoint flattens only that account's positions."""
+        self.client.post("/accounts", json={"account_id": "acct-a", "broker": "paper"})
+        self.client.post("/accounts", json={"account_id": "acct-b", "broker": "paper"})
+        adapter_a = FakeAdapter()
+        adapter_b = FakeAdapter()
+        kernel.registry.bind_adapter("acct-a", adapter_a)
+        kernel.registry.bind_adapter("acct-b", adapter_b)
+
+        slot_a = kernel.ensure_slot("acct-a", "NQ", "ORB_V5")
+        slot_a.mark_entry_sent()
+        slot_a.mark_entry_acked(Side.BUY, 1, 100.0)
+        slot_b = kernel.ensure_slot("acct-b", "NQ", "ORB_V5")
+        slot_b.mark_entry_sent()
+        slot_b.mark_entry_acked(Side.BUY, 1, 100.0)
+
+        resp = self.client.post("/killswitch/activate/acct-a")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["kill_switch"] is True
+        assert body["scope"] == "account"
+        assert body["account_id"] == "acct-a"
+        assert len(body["flattened"]) == 1
+        assert body["flattened"][0]["slot"] == slot_a.slot_id
+        assert adapter_a.closes == [("acct-a", "NQ")]
+        assert adapter_b.closes == []
+        assert slot_a.state == SlotState.FLAT
+        assert slot_b.state == SlotState.WORKING
 
 
 # Keep BaseModel import referenced for potential schema reuse without lint noise.

@@ -407,6 +407,42 @@ async def test_close_position_treats_error_code_two_as_flat(
 
 
 @pytest.mark.anyio
+async def test_close_position_direct_timeout_falls_back(
+    adapter: ProjectXAdapter,
+    mock_position_manager: AsyncMock,
+    mock_order_manager: AsyncMock,
+) -> None:
+    mock_position_manager.close_position_direct.side_effect = asyncio.TimeoutError
+
+    result = await adapter.close_position("acct-1", "ES")
+
+    assert result.success is True
+    assert result.position_id == "9876"
+    assert mock_position_manager.close_position_direct.await_count == 3
+    mock_position_manager.close_position_direct.assert_awaited_with(
+        "ES", account_id="acct-1"
+    )
+    mock_order_manager.close_position.assert_awaited_once_with(
+        "ES", method="market", account_id="acct-1"
+    )
+
+
+@pytest.mark.anyio
+async def test_close_position_none_position_treated_as_flat(
+    adapter: ProjectXAdapter,
+    mock_position_manager: AsyncMock,
+    mock_order_manager: AsyncMock,
+) -> None:
+    mock_position_manager.close_position_direct.return_value = {"success": False}
+    mock_order_manager.close_position.return_value = None
+
+    result = await adapter.close_position("acct-1", "ES")
+
+    assert result.success is True
+    assert result.closed_qty == 0
+
+
+@pytest.mark.anyio
 async def test_close_position_no_managers_returns_failure() -> None:
     broken = ProjectXAdapter(order_manager=None, position_manager=None)
 

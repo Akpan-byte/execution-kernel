@@ -17,7 +17,16 @@ from execution_kernel.types import Direction, FillEvent, PositionSnapshot
 
 @dataclass(slots=True)
 class PositionSlot:
-    """State for a single strategy position slot."""
+    """State for a single strategy position slot.
+
+    CHANGE_SUMMARY
+    2026-08-10  swarm_impl
+      - Added optional ``account_id`` so reconciliation can attribute internal
+        slots to accounts without building fake proxy objects.
+    WHY: ReconcilerActor builds PositionSlot views from kernel strategy slots;
+         carrying the account id keeps discrepancy attribution broker-consistent.
+    """
+
     slot_id: str
     symbol: str
     side: Direction | None = None
@@ -25,6 +34,7 @@ class PositionSlot:
     avg_entry: float = 0.0
     realized_pnl: float = 0.0
     fills: list[FillEvent] = field(default_factory=list)
+    account_id: str = ""
 
 
 @dataclass(slots=True)

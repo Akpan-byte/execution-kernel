@@ -51,6 +51,29 @@ class AccountRegistry:
     def get_account(self, account_id: str) -> Account | None:
         return self._accounts.get(str(account_id))
 
+    def update_account(self, account: Account) -> None:
+        """Replace an already-registered account (e.g. toggle kill switch)."""
+        key = str(account.account_id)
+        if key not in self._accounts:
+            raise KeyError(f"unknown account: {key}")
+        self._accounts[key] = account
+
+    def set_kill_switch(self, account_id: str, active: bool) -> bool:
+        """Activate or reset the per-account kill switch."""
+        account = self.get_account(account_id)
+        if account is None:
+            return False
+        self._accounts[str(account_id)] = account.__class__(
+            account_id=account.account_id,
+            name=account.name,
+            broker=account.broker,
+            credentials_ref=account.credentials_ref,
+            max_contracts=account.max_contracts,
+            daily_loss_limit=account.daily_loss_limit,
+            kill_switch_active=active,
+        )
+        return True
+
     def get_adapter(self, account_id: str) -> BrokerAdapter | None:
         return self._adapters.get(str(account_id))
 

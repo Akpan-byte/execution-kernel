@@ -27,3 +27,11 @@ dist/
 # Local burn-in / coverage artifacts
 .coverage
 .ek-data/
+.ek-burnin/
+.ek-debug/
+.ek-diagnostic/
+.ek-smoke-*/
+.ek-flatten-*/
+
+# Encryption keys / credentials (generated locally)
+credentials/

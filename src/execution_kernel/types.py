@@ -21,6 +21,9 @@
 #   - Corrected OrderStatus and OrderType docstrings so they no longer claim
 #     internal enum values match ProjectX SDK values (they are mapped in
 #     broker/projectx.py).
+# 2026-08-10  qa-agent
+#   - Added a None-guard in ``WorkingOrder.remaining_qty`` so mypy accepts the
+#     property as returning ``int`` after ``__post_init__`` normalisation.
 # WHY: One canonical definition prevents the two modules from drifting and lets
 #      broker.adapter source all result types from execution_kernel.types.
 #      Accurate docstrings avoid future adapter authors copying wrong SDK values.

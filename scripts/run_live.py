@@ -8,6 +8,9 @@
 #     be exercised before any real credentials are used.
 #   - Burn-in parameters come from env vars (EK_*); secrets stay in env
 #     (PROJECT_X_API_KEY / PROJECT_X_USERNAME / PROJECT_X_ACCOUNT_NAME).
+# 2026-08-10  swarm_impl
+#   - Rejected EK_STRATEGY=nitro_crt in burn-in validation so the live harness
+#     cannot accidentally arm a disabled strategy.
 # WHY: The kernel has never touched a live broker; this is the harness that
 #      proves "structurally better" means "runs at least as well as the best
 #      legacy single engine" on a small Topstep eval account.
@@ -51,7 +54,6 @@ from execution_kernel.control_plane.plane import ControlPlane
 from execution_kernel.kernel import ExecutionKernel
 from execution_kernel.risk.guard import RiskGuard
 from execution_kernel.runner import BarFeeder, KernelRunner
-from execution_kernel.strategy.nitro_crt import NitroCrtAdapter
 from execution_kernel.strategy.orb_v5 import OrbV5Adapter
 from execution_kernel.types import Bar
 
@@ -101,6 +103,8 @@ class _BurnInConfig:
 
     def validate(self) -> list[str]:
         errors: list[str] = []
+        if self.strategy == "nitro_crt":
+            errors.append("EK_STRATEGY=nitro_crt is disabled; use orb_v5")
         if self.max_size < 1:
             errors.append("EK_MAX_SIZE must be >= 1")
         if self.max_entries < 1:
@@ -228,12 +232,10 @@ class _PricedBarFeeder(BarFeeder):
 
 
 def _build_strategy(config: _BurnInConfig) -> Any:
+    # Nitro CRT is hard-disabled; validation above should reject it, but guard
+    # here as well in case this helper is called directly.
     if config.strategy == "nitro_crt":
-        return NitroCrtAdapter(
-            symbol=config.symbol,
-            max_size=config.max_size,
-            account=config.account_id,
-        )
+        raise ValueError("EK_STRATEGY=nitro_crt is disabled; use orb_v5")
     return OrbV5Adapter(
         symbol=config.symbol,
         max_entries=config.max_entries,

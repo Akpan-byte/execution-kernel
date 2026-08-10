@@ -204,3 +204,50 @@ https://github.com/Akpan-byte/execution-kernel.
   `PaperBrokerAdapter.set_price(bid, ask)` and `orb_v5._flatten` `%.2f` bug,
   wrote `docs/live_burnin_runbook.md`, updated knowledge graph (this-VM
   burn-in host, not Dublin VPS). Suite stays 419 green. Updated this changelog.
+
+## Status as of 2026-08-10T14:10 CDT (Kilo swarm + live burn-in)
+
+**FULL TEST SUITE: 516 passed, 0 failing.** `mypy` and `ruff` clean.
+
+### Completed today
+- **Live burn-in passed 11/11 phases on MNQ** (`scripts/live_burnin.py`) against
+  TopstepX practice account `26090061`: market buy/sell entry+flatten, limit
+  cancel, stop-market cancel, OCO entry stops, bracket stop+target, scale-in,
+  trailing stop, reentry plan, order history query, final reconcile.
+- **Flatten latency fix**: `position_manager.close_position_direct` now times
+  out in 5 s instead of 30 s; `order_manager.close_position` fallback uses 8 s;
+  added final raw `POST /Order/place` opposing-market fallback
+  (`_close_position_by_raw_market`). Two new unit tests cover timeout fallback
+  and already-flat handling.
+- **Multi-symbol validation**: `scripts/validate_symbols.py` resolves all 8
+  tested symbols via ProjectX `TradingSuite.create`: MNQ, NQ, ES, YM, MES, MYM,
+  M2K, RTY. Added `scripts/live_symbol_smoke.py` (market entry + flatten for any
+  symbol) and proved NQ end-to-end live. Added symbol-addition note to
+  `docs/operator_runbook.md`.
+- **Dashboard QA**: verified all dashboard features are wired to REST endpoints
+  (account CRUD, credential set/rotate, strategy hook/unhook, global + per-account
+  kill switches). Added 4 endpoint tests; control-plane suite now 31 passed.
+- **Helper scripts**: `scripts/live_diagnostic.py` (read-only connectivity/position
+  check) and `scripts/flatten_account.py` (manual per-symbol flatten).
+
+### Remaining known limitations
+- `close_position_direct` still emits transient errors / "Position operation
+  failed" from the SDK, but the new fallback chain flattens reliably within
+  seconds. The "Fill with no owning slot" log line appears for SDK-placed
+  flatten orders; internal slot state is corrected by the next position snapshot
+  or reconcile.
+- Only the ProjectX/TopstepX broker adapter is implemented; Tradovate and
+  Rithmic adapters remain stubs.
+- Nitro CRT strategy adapter is hard-disabled (`ENABLED = False`).
+
+### Action log
+- 2026-08-10T13:45 CDT (Kilo): ran live diagnostic, found `close_position_direct`
+  30 s timeout in burn-in audit log, launched implementer swarm.
+- 2026-08-10T13:55 CDT (Kilo subagent): hardened `close_position` flatten path,
+  added 2 unit tests, full suite 516 green.
+- 2026-08-10T13:55 CDT (Kilo subagent): created `scripts/validate_symbols.py`,
+  verified 8/8 symbols resolve, updated operator runbook.
+- 2026-08-10T13:55 CDT (Kilo subagent): dashboard QA pass, added 4 control-plane
+  endpoint tests, 31 passed.
+- 2026-08-10T14:00 CDT (Kilo): re-ran live burn-in on MNQ → 11/11 PASS; ran
+  live NQ smoke test → entry + flatten PASS; account flat, reconcile 0.

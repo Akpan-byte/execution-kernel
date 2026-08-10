@@ -4,6 +4,21 @@
 #     StrategySlot state machine, AccountRegistry routing, and the
 #     ExecutionKernel.command loop.
 # WHY: New orchestration code needs regression coverage before a live launch.
+#
+# 2026-08-10  swarm_impl
+#   - Added tests for stop-action execution: ``apply_stop_actions`` and
+#     ``step_and_execute_stops`` translate ``StopAction`` objects into exit
+#     orders with correct side, type, reduce-only tags, and idempotency keys.
+#   - Covered long/short stops and targets, idempotent re-execution, kill-switch
+#     blocking, and no-position/no-adapter error paths.
+# 2026-08-10  swarm_impl
+#   - Added tests for ``flatten_all`` and ``flatten_account`` verifying that the
+#     global and per-account kill switches close open positions through the
+#     broker adapter while leaving unrelated slots untouched.
+# WHY: StopSyncEngine previously emitted actions that were never converted to
+#      orders; these tests verify the new execution path end to end. Kill switch
+#      must flatten live exposure per PLAN §9, so kernel-level flatten helpers
+#      are covered directly.
 
 """Tests for strategy slots, account registry, and the kernel orchestrator."""
 
@@ -20,6 +35,7 @@ from execution_kernel.account.account import Account, AccountGroup
 from execution_kernel.account.registry import AccountRegistry
 from execution_kernel.config import KernelConfig
 from execution_kernel.kernel import ExecutionKernel
+from execution_kernel.lifecycle.stop_sync import StopAction
 from execution_kernel.strategy.commands import EnterPosition, FlattenSlot, ModifyStops
 from execution_kernel.strategy.slot import SlotState, StrategySlot
 from execution_kernel.types import (
@@ -33,6 +49,8 @@ from execution_kernel.types import (
     Side,
     StopLevel,
     StopPlan,
+    TargetLevel,
+    TargetPlan,
 )
 
 
@@ -275,6 +293,53 @@ class TestExecutionKernel:
         assert slot.state == SlotState.WORKING
         assert slot.qty == 2
 
+    @pytest.mark.anyio
+    async def test_flatten_all_closes_every_position(self) -> None:
+        """Global flatten closes all slots with positions."""
+        kernel = make_kernel()
+        adapter = FakeAdapter()
+        kernel.register_account(Account(account_id="a1"), adapter=adapter)
+        kernel.register_account(Account(account_id="a2"), adapter=FakeAdapter())
+
+        slot1 = kernel.ensure_slot("a1", "NQ", "orb")
+        slot1.mark_entry_sent()
+        slot1.mark_entry_acked(Side.BUY, 2, 100.0)
+        slot2 = kernel.ensure_slot("a2", "ES", "crt")
+        slot2.mark_entry_sent()
+        slot2.mark_entry_acked(Side.SELL, 1, 200.0)
+
+        flattened = await kernel.flatten_all()
+        assert len(flattened) == 2
+        assert all(r["ok"] for r in flattened)
+        assert adapter.closes == [("a1", "NQ")]
+        assert slot1.state == SlotState.FLAT
+        assert slot2.state == SlotState.FLAT
+
+    @pytest.mark.anyio
+    async def test_flatten_account_closes_only_that_account(self) -> None:
+        """Per-account flatten closes only slots owned by the target account."""
+        kernel = make_kernel()
+        a1_adapter = FakeAdapter()
+        a2_adapter = FakeAdapter()
+        kernel.register_account(Account(account_id="a1"), adapter=a1_adapter)
+        kernel.register_account(Account(account_id="a2"), adapter=a2_adapter)
+
+        slot1 = kernel.ensure_slot("a1", "NQ", "orb")
+        slot1.mark_entry_sent()
+        slot1.mark_entry_acked(Side.BUY, 2, 100.0)
+        slot2 = kernel.ensure_slot("a2", "NQ", "orb")
+        slot2.mark_entry_sent()
+        slot2.mark_entry_acked(Side.BUY, 1, 100.0)
+
+        flattened = await kernel.flatten_account("a1")
+        assert len(flattened) == 1
+        assert flattened[0]["ok"]
+        assert flattened[0]["slot"] == slot1.slot_id
+        assert a1_adapter.closes == [("a1", "NQ")]
+        assert a2_adapter.closes == []
+        assert slot1.state == SlotState.FLAT
+        assert slot2.state == SlotState.WORKING
+
     def test_step_stops_triggers_stop(self) -> None:
         kernel = make_kernel()
         adapter = FakeAdapter()
@@ -302,6 +367,191 @@ class TestExecutionKernel:
         assert len(actions) == 1
         assert actions[0].action_type == "STOP"
 
+    def test_apply_stop_actions_places_market_exit(self) -> None:
+        kernel = make_kernel()
+        adapter = FakeAdapter()
+        kernel.register_account(Account(account_id="a1"), adapter=adapter)
+
+        slot = kernel.ensure_slot("a1", "NQ", "orb")
+        slot.mark_entry_sent()
+        slot.mark_entry_acked(Side.BUY, 2, 100.0)
+
+        action = StopAction(
+            slot_id=slot.slot_id,
+            level_idx=0,
+            action_type="STOP",
+            price=99.0,
+            qty=2,
+            reduce_only=True,
+        )
+        results = asyncio.run(kernel.apply_stop_actions([action]))
+        assert len(results) == 1
+        assert results[0]["ok"]
+        assert results[0]["action_type"] == "STOP"
+        assert len(adapter.placed) == 1
+        intent = adapter.placed[0]
+        assert intent.order_type == "MARKET"
+        assert intent.side == "sell"
+        assert intent.qty == 2
+        assert intent.tags["reduce_only"] == "True"
+        assert intent.tags["action_type"] == "STOP"
+        assert intent.idempotency_key.startswith("test-kernel:exit:")
+
+    def test_apply_stop_actions_places_limit_target(self) -> None:
+        kernel = make_kernel()
+        adapter = FakeAdapter()
+        kernel.register_account(Account(account_id="a1"), adapter=adapter)
+
+        slot = kernel.ensure_slot("a1", "NQ", "orb")
+        slot.mark_entry_sent()
+        slot.mark_entry_acked(Side.SELL, 1, 100.0)
+
+        action = StopAction(
+            slot_id=slot.slot_id,
+            level_idx=0,
+            action_type="TARGET",
+            price=97.0,
+            qty=1,
+            reduce_only=True,
+        )
+        results = asyncio.run(kernel.apply_stop_actions([action]))
+        assert results[0]["ok"]
+        intent = adapter.placed[0]
+        assert intent.order_type == "LIMIT"
+        assert intent.side == "buy"
+        assert intent.limit_price == 97.0
+
+    def test_apply_stop_actions_idempotent(self) -> None:
+        kernel = make_kernel()
+        adapter = FakeAdapter()
+        kernel.register_account(Account(account_id="a1"), adapter=adapter)
+
+        slot = kernel.ensure_slot("a1", "NQ", "orb")
+        slot.mark_entry_sent()
+        slot.mark_entry_acked(Side.BUY, 1, 100.0)
+
+        action = StopAction(
+            slot_id=slot.slot_id,
+            level_idx=0,
+            action_type="STOP",
+            price=99.0,
+            qty=1,
+        )
+        results1 = asyncio.run(kernel.apply_stop_actions([action]))
+        results2 = asyncio.run(kernel.apply_stop_actions([action]))
+        assert results1[0]["ok"]
+        # Second call is idempotent and does not place a duplicate order.
+        assert results2[0]["ok"]
+        assert len(adapter.placed) == 1
+
+    def test_apply_stop_actions_blocks_when_account_kill_switch_active(self) -> None:
+        kernel = make_kernel()
+        adapter = FakeAdapter()
+        kernel.register_account(
+            Account(account_id="a1", kill_switch_active=True), adapter=adapter
+        )
+
+        slot = kernel.ensure_slot("a1", "NQ", "orb")
+        slot.mark_entry_sent()
+        slot.mark_entry_acked(Side.BUY, 1, 100.0)
+
+        action = StopAction(
+            slot_id=slot.slot_id,
+            level_idx=0,
+            action_type="STOP",
+            price=99.0,
+            qty=1,
+        )
+        results = asyncio.run(kernel.apply_stop_actions([action]))
+        assert not results[0]["ok"]
+        assert "Kill switch" in results[0]["error"]
+        assert len(adapter.placed) == 0
+
+    def test_apply_stop_actions_unknown_slot_reports_error(self) -> None:
+        kernel = make_kernel()
+        adapter = FakeAdapter()
+        kernel.register_account(Account(account_id="a1"), adapter=adapter)
+
+        action = StopAction(
+            slot_id="missing",
+            level_idx=0,
+            action_type="STOP",
+            price=99.0,
+            qty=1,
+        )
+        results = asyncio.run(kernel.apply_stop_actions([action]))
+        assert not results[0]["ok"]
+        assert results[0]["error"] == "Unknown slot"
+
+    def test_apply_stop_actions_no_position_reports_error(self) -> None:
+        kernel = make_kernel()
+        adapter = FakeAdapter()
+        kernel.register_account(Account(account_id="a1"), adapter=adapter)
+
+        slot = kernel.ensure_slot("a1", "NQ", "orb")
+        action = StopAction(
+            slot_id=slot.slot_id,
+            level_idx=0,
+            action_type="STOP",
+            price=99.0,
+            qty=1,
+        )
+        results = asyncio.run(kernel.apply_stop_actions([action]))
+        assert not results[0]["ok"]
+        assert "no open position" in results[0]["error"].lower()
+
+    def test_apply_stop_actions_no_adapter_reports_error(self) -> None:
+        kernel = make_kernel()
+        kernel.register_account(Account(account_id="a1"))
+
+        slot = kernel.ensure_slot("a1", "NQ", "orb")
+        slot.mark_entry_sent()
+        slot.mark_entry_acked(Side.BUY, 1, 100.0)
+
+        action = StopAction(
+            slot_id=slot.slot_id,
+            level_idx=0,
+            action_type="STOP",
+            price=99.0,
+            qty=1,
+        )
+        results = asyncio.run(kernel.apply_stop_actions([action]))
+        assert not results[0]["ok"]
+        assert "No broker adapter" in results[0]["error"]
+
+    def test_step_and_execute_stops_places_order(self) -> None:
+        kernel = make_kernel()
+        adapter = FakeAdapter()
+        kernel.register_account(Account(account_id="a1"), adapter=adapter)
+
+        stop_plan = StopPlan(
+            levels=[StopLevel(qty=1, price=99.0, type="stop")]
+        )
+        target_plan = TargetPlan(
+            levels=[TargetLevel(qty=1, price=105.0, type="limit")]
+        )
+        cmd = EnterPosition(
+            account="a1",
+            symbol="NQ",
+            side=Side.BUY,
+            qty=1,
+            entry_order=EntryOrderSpec(
+                order_type=OrderType.MARKET, side=OrderSide.BUY, price=100.0
+            ),
+            stop_plan=stop_plan,
+            target_plan=target_plan,
+            tags={"strategy": "orb"},
+        )
+        results = asyncio.run(kernel.execute_command(cmd))
+        slot_id = results[0]["slot"]
+        kernel.get_slot(slot_id).mark_entry_acked(Side.BUY, 1, 100.0)
+
+        results = asyncio.run(kernel.step_and_execute_stops({"NQ": 105.5}))
+        assert len(results) == 1
+        assert results[0]["ok"]
+        assert results[0]["action_type"] == "TARGET"
+        assert len(adapter.placed) == 2  # entry + target exit
+
     def test_modify_stops_updates_plan(self) -> None:
         kernel = make_kernel()
         adapter = FakeAdapter()
@@ -327,7 +577,9 @@ class TestExecutionKernel:
         slot.mark_entry_acked(Side.BUY, 1, 100.0)
         assert slot.state == SlotState.WORKING
 
-        out = asyncio.run(kernel.execute_command(FlattenSlot(slot_id=slot.slot_id), slot_id=slot.slot_id))
+        out = asyncio.run(
+            kernel.execute_command(FlattenSlot(slot_id=slot.slot_id), slot_id=slot.slot_id)
+        )
         assert out[0]["ok"]
         assert adapter.closes == [("a1", "NQ")]
         assert slot.state == SlotState.FLAT

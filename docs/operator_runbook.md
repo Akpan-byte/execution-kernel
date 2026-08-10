@@ -173,7 +173,40 @@ Two real wiring bugs were found and fixed while proving the E2E path:
 Regression coverage: `test_e2e_fill_reaches_slot_and_monitor_snapshot` and
 `test_stale_fill_after_flatten_does_not_resurrect_position`.
 
-## 7. Going live (checklist)
+## 7. Adding a new tradable symbol
+
+The kernel uses a `contract_map` to translate kernel symbols (e.g. `MNQ`) into
+broker contract ids (e.g. `CON.F.US.MNQ.U26`).  `ProjectXAdapter` resolves
+entries via `_resolve_contract_id` and normalizes broker snapshots back to
+kernel symbols via `_reverse_contract_map`.
+
+To add a new symbol safely:
+
+1. Run the read-only validator to confirm the broker recognizes the symbol and
+to discover its contract id:
+
+   ```bash
+   python scripts/validate_symbols.py --symbols MNQ NQ ES YM MES MYM M2K RTY
+   ```
+
+2. Copy the resolved contract id into the `contract_map` passed to
+   `ProjectXAdapter` (or into `suite_events_to_feed` if you are using
+   `run_live.py`).  For example:
+
+   ```python
+   contract_map={"MNQ": "CON.F.US.MNQ.U26", "ES": "CON.F.US.EP.U26"}
+   ```
+
+3. Verify the reverse mapping works by checking that position and order
+   snapshots from the broker are keyed by the kernel symbol, not the full
+   contract id.  If a symbol resolves but snapshots still show the raw contract
+   id, the `contract_map` entry is missing or mismatched.
+
+Only symbols that pass `validate_symbols.py` should be added to a live runner;
+`run_live.py` currently defaults to `{symbol: symbol}`, which is only correct if
+the kernel symbol happens to match the broker's contract id exactly.
+
+## 8. Going live (checklist)
 
 The fastest live path is the burn-in entrypoint — see
 [`live_burnin_runbook.md`](live_burnin_runbook.md). For the manual checklist:
