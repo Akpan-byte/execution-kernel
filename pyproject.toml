@@ -1,0 +1,94 @@
+# CHANGE_SUMMARY
+# 2026-08-09  kilo
+#   - Created pyproject.toml for the execution_kernel package.
+#   - Configured src/ layout, Python 3.12 requirement, optional orjson,
+#     and dev dependencies for pytest, mypy, and ruff.
+# WHY: Phase 0 deliverable — establish a reproducible build/test/lint harness
+#      before implementing the kernel modules.
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "execution-kernel"
+version = "0.1.0"
+description = "Reusable, broker/prop-firm-agnostic execution kernel for futures trading."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [
+    { name = "AkpanBrain" },
+]
+keywords = ["trading", "futures", "execution", "prop-firm", "broker-agnostic"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial",
+]
+dependencies = []
+
+[project.optional-dependencies]
+orjson = ["orjson>=3.9"]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "mypy>=1.8",
+    "ruff>=0.3.0",
+]
+
+[project.urls]
+Repository = "https://github.com/Akpan-byte/akpanbrain"
+Issues = "https://github.com/Akpan-byte/akpanbrain/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/execution_kernel"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src/execution_kernel",
+    "tests",
+    "pyproject.toml",
+    "README.md",
+    "PLAN.md",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_return_any = true
+warn_unused_ignores = true
+show_error_codes = true
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = ["src"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+indent-width = 4
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # Pyflakes
+    "W",   # pycodestyle warnings
+    "I",   # isort
+    "N",   # pep8-naming
+    "D",   # pydocstyle
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+    "C4",  # flake8-comprehensions
+    "SIM", # flake8-simplify
+]
+ignore = ["D104", "D107"]  # __init__ and __init__ docstring requirements
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"

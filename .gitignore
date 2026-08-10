@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build / packaging
+build/
+dist/
+*.whl
+
+# Environment
+.env
+.venv/
+
+# Audit / journal outputs (local development)
+*.journal
+*.jsonl
+*.snapshot
+
+# Hypothesis example DB
+.hypothesis/
