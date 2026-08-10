@@ -3,6 +3,10 @@
 #   - Created execution_kernel.journal append-only event journal and snapshot store.
 #   - Implements atomic writes, segment files, monotonic sequences, replay, and
 #     error handling.
+# 2026-08-10  kilo
+#   - Added fsync to atomic writes and docstrings to public properties.
+#   - Made latest_snapshot fall back to the newest historical snapshot when
+#     latest.json is missing or corrupt, improving crash recovery.
 # WHY: Event sourcing is the kernel's source of truth for restart recovery and
 #      no-hallucination state reconstruction.
 
@@ -11,11 +15,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import tempfile
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -56,12 +61,14 @@ class EventJournal:
 
     @property
     def journal_dir(self) -> Path:
+        """Return the journal segment directory, creating it if needed."""
         path = self._base_dir / "journal"
         path.mkdir(parents=True, exist_ok=True)
         return path
 
     @property
     def snapshots_dir(self) -> Path:
+        """Return the snapshot directory, creating it if needed."""
         path = self._base_dir / "snapshots"
         path.mkdir(parents=True, exist_ok=True)
         return path
@@ -99,14 +106,13 @@ class EventJournal:
         try:
             try:
                 os.write(fd, data)
+                os.fsync(fd)
             finally:
                 os.close(fd)
             os.replace(tmp, path)
         except OSError:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp)
-            except OSError:
-                pass
             raise
 
     def _segment_path(self, sequence: int) -> Path:
@@ -126,7 +132,7 @@ class EventJournal:
             sequence = self._sequence
             record = JournalRecord(
                 sequence=sequence,
-                timestamp=datetime.now(timezone.utc),
+                timestamp=datetime.now(UTC),
                 payload=payload,
             )
             line = json.dumps(
@@ -203,7 +209,7 @@ class EventJournal:
             seq = sequence if sequence is not None else self._sequence
             snapshot = Snapshot(
                 sequence=seq,
-                timestamp=datetime.now(timezone.utc),
+                timestamp=datetime.now(UTC),
                 state=state,
             )
             wrapper = {
@@ -219,13 +225,10 @@ class EventJournal:
             self._atomic_write(self.snapshots_dir / "latest.json", payload)
             return snapshot
 
-    async def latest_snapshot(self) -> Snapshot | None:
-        """Return the most recent snapshot, if any."""
-        latest = self.snapshots_dir / "latest.json"
-        if not latest.exists():
-            return None
+    def _parse_snapshot(self, path: Path) -> Snapshot | None:
+        """Parse a snapshot file, returning ``None`` if it is unreadable."""
         try:
-            data = json.loads(latest.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             return Snapshot(
                 sequence=int(data["sequence"]),
                 timestamp=datetime.fromisoformat(data["timestamp"]),
@@ -233,6 +236,27 @@ class EventJournal:
             )
         except (OSError, json.JSONDecodeError, KeyError, ValueError):
             return None
+
+    async def latest_snapshot(self) -> Snapshot | None:
+        """Return the most recent snapshot, if any.
+
+        If ``latest.json`` is missing or unreadable, fall back to the newest
+        historical snapshot so crash recovery can still resume from a snapshot.
+        """
+        latest = self.snapshots_dir / "latest.json"
+        if latest.exists():
+            snapshot = self._parse_snapshot(latest)
+            if snapshot is not None:
+                return snapshot
+
+        fallback: Snapshot | None = None
+        for historical in self.snapshots_dir.glob("snapshot-*.json"):
+            snapshot = self._parse_snapshot(historical)
+            if snapshot is not None and (
+                fallback is None or snapshot.sequence > fallback.sequence
+            ):
+                fallback = snapshot
+        return fallback
 
     async def replay(self) -> tuple[Snapshot | None, list[JournalRecord]]:
         """Return the latest snapshot and all events after it."""

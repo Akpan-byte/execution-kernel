@@ -18,8 +18,16 @@
 #     tags["slot_id"] is stored on the WorkingOrder and re-emitted on every
 #     FillEvent so ExecutionKernel.on_fill can ack the owning slot in the full
 #     BarFeeder -> KernelRunner -> PaperBroker -> kernel path.
+# 2026-08-10  qa-agent
+#   - Preserved ``slot_id`` through ``modify_order`` and ``cancel_order`` so
+#     working-order copies do not lose kernel attribution.
+#   - Added basic TRAILING_STOP support in ``set_price``: stop price trails the
+#     favourable midpoint movement by the initial distance.
+#   - Added concrete return types for ``get_positions`` / ``get_orders`` and
+#     tightened the event-queue annotation.
 # WHY: Phase 12 E2E dry-run showed fills were dropped because the slot tag was
 #      lost between place_order and _fill_order (slot stayed ENTERING forever).
+#      Trailing-stop support is required by the execution-kernel contract.
 #
 # 2026-08-09  kilo
 #   - Created paper.py with the original simulated broker adapter.
@@ -31,7 +39,6 @@ import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
 
 from execution_kernel.events import (
     BrokerEvent,
@@ -50,12 +57,17 @@ from execution_kernel.interfaces import (
     OrderUpdate,
 )
 from execution_kernel.types import (
+    AccountId,
     Direction,
     FillEvent,
+    FillId,
+    OrderId,
     OrderSide,
     OrderStatus,
     OrderType,
     PositionSnapshot,
+    SlotId,
+    Symbol,
     WorkingOrder,
 )
 
@@ -71,9 +83,11 @@ class PaperBrokerAdapter(BrokerAdapter):
 
     _orders: dict[str, WorkingOrder] = field(default_factory=dict)
     _positions: dict[str, PositionSnapshot] = field(default_factory=dict)
-    _event_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
+    _event_queue: asyncio.Queue[BrokerEvent] = field(default_factory=asyncio.Queue)
     _mid_price: float = 0.0
     _connected: bool = False
+    # Trailing-stop distance per order id, computed from initial mid - stop_price.
+    _trailing_distances: dict[str, float] = field(default_factory=dict)
 
     async def connect(self) -> None:
         """Set the broker as connected."""
@@ -91,41 +105,92 @@ class PaperBrokerAdapter(BrokerAdapter):
         for order_id, order in list(self._orders.items()):
             if not order.is_working:
                 continue
+            qty = order.qty
+            if qty is None:
+                continue
             if order.order_type == OrderType.LIMIT:
+                limit_price = order.limit_price
+                if limit_price is None:
+                    continue
                 # simplistic cross check
                 cross = (
-                    (order.is_buy and self._mid_price <= order.limit_price)
-                    or (not order.is_buy and self._mid_price >= order.limit_price)
+                    (order.is_buy and self._mid_price <= limit_price)
+                    or (not order.is_buy and self._mid_price >= limit_price)
                 )
                 if cross:
-                    asyncio.create_task(self._fill_order(order_id, order.limit_price, order.qty))
+                    asyncio.create_task(self._fill_order(order_id, limit_price, qty))
             elif order.order_type == OrderType.STOP_MARKET:
+                stop_price = order.stop_price
+                if stop_price is None:
+                    continue
                 cross = (
-                    (order.is_buy and self._mid_price >= order.stop_price)
-                    or (not order.is_buy and self._mid_price <= order.stop_price)
+                    (order.is_buy and self._mid_price >= stop_price)
+                    or (not order.is_buy and self._mid_price <= stop_price)
                 )
                 if cross:
-                    asyncio.create_task(self._fill_order(order_id, order.stop_price, order.qty))
+                    asyncio.create_task(self._fill_order(order_id, stop_price, qty))
             elif order.order_type == OrderType.STOP_LIMIT:
-                if order.limit_price is None:
+                stop_price = order.stop_price
+                limit_price = order.limit_price
+                if stop_price is None:
+                    continue
+                if limit_price is None:
                     # Treat as a plain stop-market order.
                     cross = (
-                        (order.is_buy and self._mid_price >= order.stop_price)
-                        or (not order.is_buy and self._mid_price <= order.stop_price)
+                        (order.is_buy and self._mid_price >= stop_price)
+                        or (not order.is_buy and self._mid_price <= stop_price)
                     )
-                    fill_price = order.stop_price
+                    fill_price = stop_price
                 else:
                     triggered = (
-                        (order.is_buy and self._mid_price >= order.stop_price)
-                        or (not order.is_buy and self._mid_price <= order.stop_price)
+                        (order.is_buy and self._mid_price >= stop_price)
+                        or (not order.is_buy and self._mid_price <= stop_price)
                     )
                     cross = triggered and (
-                        (order.is_buy and self._mid_price <= order.limit_price)
-                        or (not order.is_buy and self._mid_price >= order.limit_price)
+                        (order.is_buy and self._mid_price <= limit_price)
+                        or (not order.is_buy and self._mid_price >= limit_price)
                     )
-                    fill_price = order.limit_price
+                    fill_price = limit_price
                 if cross:
-                    asyncio.create_task(self._fill_order(order_id, fill_price, order.qty))
+                    asyncio.create_task(self._fill_order(order_id, fill_price, qty))
+            elif order.order_type == OrderType.TRAILING_STOP:
+                self._update_trailing_stop(order_id, order)
+                stop_price = order.stop_price
+                if stop_price is None:
+                    continue
+                cross = (
+                    (order.is_buy and self._mid_price >= stop_price)
+                    or (not order.is_buy and self._mid_price <= stop_price)
+                )
+                if cross:
+                    asyncio.create_task(self._fill_order(order_id, stop_price, qty))
+
+    def _update_trailing_stop(self, order_id: str, order: WorkingOrder) -> None:
+        """Trail the stop price for a TRAILING_STOP order."""
+        stop_price = order.stop_price
+        if stop_price is None:
+            return
+        distance = self._trailing_distances.get(order_id)
+        if distance is None:
+            distance = abs(self._mid_price - stop_price)
+            self._trailing_distances[order_id] = distance
+        if order.is_buy:
+            new_stop = min(stop_price, self._mid_price + distance)
+        else:
+            new_stop = max(stop_price, self._mid_price - distance)
+        if new_stop != stop_price:
+            self._orders[order_id] = WorkingOrder(
+                order_id=order.order_id,
+                account_id=order.account_id,
+                status=order.status,
+                order_type=order.order_type,
+                side=order.side,
+                qty=order.qty,
+                symbol=order.symbol,
+                limit_price=order.limit_price,
+                stop_price=new_stop,
+                slot_id=order.slot_id,
+            )
 
     async def _fill_order(self, order_id: str, price: float, qty: int) -> None:
         if order_id not in self._orders:
@@ -154,17 +219,17 @@ class PaperBrokerAdapter(BrokerAdapter):
         self._orders[order_id] = updated_order
 
         # emit fill event
-        fill_id = str(uuid.uuid4())
+        fill_id = FillId(str(uuid.uuid4()))
         fill = FillEvent(
             fill_id=fill_id,
-            order_id=order.order_id,
-            account_id=order.account_id,
+            order_id=OrderId(str(order.order_id)),
+            account_id=AccountId(str(order.account_id)),
             side=order.side,
             qty=qty,
             price=price,
             timestamp=datetime.now(UTC),
             symbol=order.symbol,
-            tags={"slot_id": slot_id} if slot_id else None,
+            tags={"slot_id": str(slot_id)} if slot_id else {},
         )
         await self._event_queue.put(BrokerFillEvent(fill=fill))
         await self._event_queue.put(OrderFilled(
@@ -242,21 +307,29 @@ class PaperBrokerAdapter(BrokerAdapter):
 
         order = WorkingOrder(
             order_id=order_id,
-            account_id=intent.account_id,
+            account_id=AccountId(str(intent.account_id)),
             status=OrderStatus.OPEN,
             order_type=order_type_enum,
             side=order_side_enum,
             qty=intent.qty or 0,
-            symbol=intent.symbol,
+            symbol=Symbol(str(intent.symbol)),
             limit_price=intent.limit_price,
             stop_price=intent.stop_price,
-            slot_id=intent.tags.get("slot_id") if intent.tags else None,
+            slot_id=(
+                SlotId(slot_id)
+                if (slot_id := intent.tags.get("slot_id") if intent.tags else None)
+                else None
+            ),
         )
         self._orders[order_id] = order
         await self._event_queue.put(OrderAck(order_id=order_id))
 
         if order_type_enum == OrderType.MARKET:
-            asyncio.create_task(self._fill_order(order_id, self._mid_price, order.qty))
+            asyncio.create_task(self._fill_order(order_id, self._mid_price, order.qty or 0))
+        elif order_type_enum == OrderType.TRAILING_STOP:
+            self._trailing_distances[order_id] = abs(
+                self._mid_price - (intent.stop_price or self._mid_price)
+            )
 
         return OrderResult(success=True, order_id=order_id)
 
@@ -274,9 +347,14 @@ class PaperBrokerAdapter(BrokerAdapter):
             qty=update.qty if update.qty is not None else order.qty,
             symbol=order.symbol,
             limit_price=update.limit_price if update.limit_price is not None else order.limit_price,
-            stop_price=update.stop_price if update.stop_price is not None else order.stop_price
+            stop_price=update.stop_price if update.stop_price is not None else order.stop_price,
+            slot_id=order.slot_id,
         )
         self._orders[order_id] = new_order
+        if new_order.order_type == OrderType.TRAILING_STOP and update.stop_price is not None:
+            self._trailing_distances[order_id] = abs(
+                self._mid_price - update.stop_price
+            )
         return ModifyResult(success=True, order_id=order_id)
 
     async def cancel_order(self, order_id: str) -> CancelResult:
@@ -300,13 +378,15 @@ class PaperBrokerAdapter(BrokerAdapter):
             qty=order.qty,
             symbol=order.symbol,
             limit_price=order.limit_price,
-            stop_price=order.stop_price
+            stop_price=order.stop_price,
+            slot_id=order.slot_id,
         )
         self._orders[order_id] = new_order
+        self._trailing_distances.pop(order_id, None)
         await self._event_queue.put(OrderCancelled(broker_order_id=order_id))
         return CancelResult(success=True, order_id=order_id)
 
-    async def get_positions(self, account: str) -> list[Any]:
+    async def get_positions(self, account: str) -> list[PositionSnapshot]:
         """Return broker-side positions for an account."""
         return [
             pos
@@ -314,7 +394,7 @@ class PaperBrokerAdapter(BrokerAdapter):
             if str(pos.account_id) == str(account) and pos.size > 0
         ]
 
-    async def get_orders(self, account: str) -> list[Any]:
+    async def get_orders(self, account: str) -> list[WorkingOrder]:
         """Return all orders on the simulated book for an account."""
         return [o for o in self._orders.values() if str(o.account_id) == str(account)]
 

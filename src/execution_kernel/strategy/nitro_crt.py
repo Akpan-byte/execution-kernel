@@ -8,6 +8,10 @@
 #     adapter runs standalone in paper mode; set `signal_backend` to a callable
 #     returning (direction, entry, stop, target) to plug the real backtested
 #     signal library.
+# 2026-08-10  qa-agent
+#   - Removed unused datetime field from internal OHLC buffer and narrowed its
+#     type to dict[str, float]; this fixes mypy errors in the default CRT
+#     recogniser.
 # WHY: Kernel must be able to run Nitro CRT in paper mode before live.
 
 """Nitro CRT strategy adapter for the execution kernel."""
@@ -124,7 +128,7 @@ class NitroCrtAdapter(StrategyAdapter):
         """Evaluate one bar and emit a bracket setup if the backend fires."""
         commands: list[StrategyCommand] = []
         self._reset_if_new_session(ts)
-        self._bars.append({"h": high, "l": low, "c": close, "t": ts})
+        self._bars.append({"h": high, "l": low, "c": close})
 
         if self._slot.state != "flat":
             return commands  # one setup per session

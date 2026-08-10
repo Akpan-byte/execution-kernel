@@ -5,9 +5,12 @@
 #   - Moved the canonical ``BrokerAdapter`` ABC here from interfaces.py.
 #   - Sourced result dataclasses from ``execution_kernel.types`` to keep this
 #     module independent of ``interfaces.py`` and avoid circular imports.
-# WHY: The broker package needs a type-safe base class.  Defining it here and
-#      importing only from ``types.py`` breaks the import cycle between
-#      ``interfaces.py`` and ``broker.adapter``.
+# 2026-08-10  qa-agent
+#   - Kept the ``yield`` placeholder in ``on_event`` and added ``# type: ignore[misc]``
+#     so mypy accepts the abstract async generator while subclasses still see the
+#     correct ``AsyncGenerator`` return type.
+# WHY: ``...`` makes the base method a Coroutine, which breaks subclass overrides
+#      that return ``AsyncGenerator``; a bare ``yield`` preserves the generator type.
 
 """Broker adapter entry point and abstract base class."""
 
@@ -71,9 +74,9 @@ class BrokerAdapter(ABC):
         """Flatten the position for the given account and symbol."""
 
     @abstractmethod
-    async def on_event(self) -> AsyncGenerator["BrokerEvent", None]:
+    async def on_event(self) -> AsyncGenerator[BrokerEvent, None]:
         """Yield broker events (fills, cancels, position updates)."""
-        yield  # pragma: no cover
+        yield  # type: ignore[misc]  # pragma: no cover
 
 
 __all__ = ["BrokerAdapter"]

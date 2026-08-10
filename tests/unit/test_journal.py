@@ -5,11 +5,12 @@
 #     crash-safety, sequence monotonicity, and error handling.
 
 """Unit tests for the append-only event journal and snapshot store."""
+# ruff: noqa: D103
 
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -80,11 +81,11 @@ async def test_read_since_after_sequence(journal: EventJournal) -> None:
 
 @pytest.mark.anyio
 async def test_read_since_by_datetime(journal: EventJournal) -> None:
-    before = datetime.now(timezone.utc)
+    before = datetime.now(UTC)
     await journal.append({"n": 1})
-    middle = datetime.now(timezone.utc)
+    middle = datetime.now(UTC)
     await journal.append({"n": 2})
-    after = datetime.now(timezone.utc)
+    after = datetime.now(UTC)
 
     records = await journal.read_since(since=middle)
     assert [r.payload["n"] for r in records] == [2]
@@ -99,7 +100,7 @@ async def test_read_since_by_datetime(journal: EventJournal) -> None:
 @pytest.mark.anyio
 async def test_read_since_combined_filters(journal: EventJournal) -> None:
     await journal.append({"n": 1})
-    middle = datetime.now(timezone.utc)
+    middle = datetime.now(UTC)
     await journal.append({"n": 2})
     await journal.append({"n": 3})
 
@@ -189,7 +190,7 @@ async def test_sequence_initializes_from_existing_segments(tmp_path: Path) -> No
         json.dumps(
             {
                 "sequence": 7,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
                 "payload": {"n": 7},
             }
         )
@@ -200,7 +201,7 @@ async def test_sequence_initializes_from_existing_segments(tmp_path: Path) -> No
         json.dumps(
             {
                 "sequence": 9,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
                 "payload": {"n": 9},
             }
         )
@@ -220,7 +221,7 @@ async def test_sequence_initializes_from_snapshot(tmp_path: Path) -> None:
     snapshots_dir.mkdir(parents=True)
     wrapper = {
         "sequence": 42,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "state": {"counter": 42},
     }
     (snapshots_dir / "latest.json").write_text(
@@ -241,7 +242,7 @@ async def test_sequence_initializes_from_snapshot_and_segments(tmp_path: Path) -
         json.dumps(
             {
                 "sequence": 10,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
                 "payload": {"n": 10},
             }
         )
@@ -253,7 +254,7 @@ async def test_sequence_initializes_from_snapshot_and_segments(tmp_path: Path) -
     snapshots_dir.mkdir(parents=True)
     wrapper = {
         "sequence": 25,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "state": {"counter": 25},
     }
     (snapshots_dir / "latest.json").write_text(
@@ -367,7 +368,7 @@ async def test_latest_snapshot_reads_historical_when_latest_missing(tmp_path: Pa
     # Only a historical snapshot exists; latest.json is absent.
     wrapper = {
         "sequence": 5,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "state": {"counter": 5},
     }
     (snapshots_dir / "snapshot-00000000000000000005.json").write_text(
@@ -375,10 +376,13 @@ async def test_latest_snapshot_reads_historical_when_latest_missing(tmp_path: Pa
     )
 
     journal = EventJournal(tmp_path)
-    # latest_snapshot only reads latest.json, so it returns None here.
-    assert await journal.latest_snapshot() is None
+    # latest_snapshot falls back to the newest historical snapshot.
+    snapshot = await journal.latest_snapshot()
+    assert snapshot is not None
+    assert snapshot.sequence == 5
+    assert snapshot.state == {"counter": 5}
 
-    # But the next append should still start after the historical snapshot.
+    # The next append should still start after the historical snapshot.
     record = await journal.append({"n": 6})
     assert record.sequence == 6
 

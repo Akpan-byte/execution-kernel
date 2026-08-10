@@ -7,7 +7,7 @@
 
 from execution_kernel.strategy.context import KernelContext
 from execution_kernel.strategy.nitro_crt import NitroCrtAdapter
-from execution_kernel.strategy.orb_v5 import OrbV5Adapter, OrbTFTuning
+from execution_kernel.strategy.orb_v5 import OrbTFTuning, OrbV5Adapter
 
 __all__ = [
     "KernelContext",

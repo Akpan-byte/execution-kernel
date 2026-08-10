@@ -8,6 +8,8 @@
     from a restart mid-trade.
   - Documented the two Phase 12 E2E wiring fixes so operators know what the
     corrected loop looks like.
+  - §7 Going live now points at scripts/run_live.py + live_burnin_runbook.md;
+    deployment target is this VM (not Dublin VPS), dedicated VM later.
 WHY: Phase 13 deliverable — an operator needs one document that explains the
      live loop end-to-end without reading kernel internals.
 -->
@@ -173,12 +175,17 @@ Regression coverage: `test_e2e_fill_reaches_slot_and_monitor_snapshot` and
 
 ## 7. Going live (checklist)
 
-- [ ] Deploy the kernel on a machine the prop firm allows (VPS/LFA
-      compliance — see PLAN §12).
-- [ ] Bind a real `ProjectXAdapter`/`RithmicAdapter` instead of the paper
-      broker; keep `PaperBrokerAdapter` for nightly sim burns.
-- [ ] Wire `MarketDataAdapter` instead of `BarFeeder` for live bars.
-- [ ] Run reconcile on startup and every N minutes.
-- [ ] Turn on the dashboard (`uvicorn` on `api.build_control_plane_app`).
+The fastest live path is the burn-in entrypoint — see
+[`live_burnin_runbook.md`](live_burnin_runbook.md). For the manual checklist:
+
+- [ ] Run the burn-in on this VM (deployment host for now; dedicated VM later —
+      see PLAN §12 for prop-firm/location compliance).
+- [ ] Bind a real `ProjectXAdapter` instead of the paper broker via
+      `TradingSuite.create`; keep `PaperBrokerAdapter` for nightly sim burns.
+- [ ] Wire `MarketDataAdapter` (`EK_FEED`) instead of `BarFeeder` for live bars.
+- [ ] Run reconcile on startup and every N minutes (done automatically by
+      `run_live.py`).
+- [ ] Turn on the dashboard (`run_live.py` serves `api.build_control_plane_app`
+      in-process; `--no-dashboard` to skip).
 - [ ] Activate the kill switch manually before any anomaly, and rely on
       `risk_guard` daily-loss/drawdown floors for automated halts.

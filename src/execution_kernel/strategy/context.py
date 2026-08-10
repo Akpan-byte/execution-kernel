@@ -24,6 +24,7 @@ class KernelContext(StrategyContext):
     _slots: dict[str, Any] = None  # type: ignore[assignment]
 
     async def get_position(self) -> Any:
+        """Return the current position for this slot, if any."""
         slot = self._slots.get(self.slot_id) if self._slots else None
         if slot is None:
             return None
@@ -35,7 +36,9 @@ class KernelContext(StrategyContext):
         }
 
     async def get_orders(self) -> list[Any]:
+        """Return working orders attributed to this slot (stub)."""
         return []
 
 
 __all__ = ["KernelContext"]
+

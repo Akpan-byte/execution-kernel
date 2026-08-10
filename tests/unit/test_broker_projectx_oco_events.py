@@ -411,3 +411,44 @@ async def test_cancel_event_resolves_oco_pair(adapter, order_manager, event_bus)
     assert isinstance(events[0], OrderCancelled)
     order_manager.cancel_order.assert_awaited_with(200, account_id="acct-1")
     assert adapter.oco_registry.sibling(100) is None
+
+
+@pytest.mark.anyio
+async def test_modify_event_does_not_cancel_oco_sibling(
+    adapter, order_manager, event_bus
+):
+    # Seed an OCO pair.
+    order_manager.place_order.side_effect = [
+        _make_place_response(100),
+        _make_place_response(200),
+    ]
+    order_manager.get_order_by_id.return_value = _make_working_order(100, status=1)
+    await adapter.place_oco_entry_stops("acct-1", "YM", 1, 44000.0, 46000.0)
+
+    order_manager.cancel_order.reset_mock()
+
+    task = asyncio.create_task(_collect_events(adapter, 1))
+    await asyncio.sleep(0)
+    event_bus.emit(
+        EventType.ORDER_MODIFIED,
+        _MockEvent(
+            EventType.ORDER_MODIFIED,
+            {
+                "order_id": 100,
+                "order": {
+                    "status": "open",
+                    "fillVolume": 0,
+                    "remainingSize": 1,
+                    "limitPrice": 45000.0,
+                },
+                "symbol": "YM",
+            },
+        ),
+    )
+    events = await task
+
+    assert len(events) == 1
+    assert isinstance(events[0], OrderStatusUpdated)
+    order_manager.cancel_order.assert_not_awaited()
+    assert adapter.oco_registry.sibling(100) == "200"
+    assert adapter.oco_registry.sibling(200) == "100"

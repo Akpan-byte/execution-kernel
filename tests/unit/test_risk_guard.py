@@ -1,7 +1,7 @@
-import pytest
 from datetime import datetime
+
 from execution_kernel.risk.guard import RiskGuard
-from execution_kernel.types import FillEvent, AccountId, OrderId, OrderSide, FillId
+from execution_kernel.types import AccountId, FillEvent, FillId, OrderId, OrderSide
 
 # CHANGE_SUMMARY
 # 2026-08-09  agent
@@ -22,25 +22,37 @@ def test_manual_kill_switch():
 
 def test_daily_loss_triggers_kill_switch():
     guard = RiskGuard(max_daily_loss=100)
-    fill1 = FillEvent(fill_id=FillId("f1"), order_id=OrderId("o1"), account_id=AccountId("acc1"), side=OrderSide.BUY, qty=1, price=100.0, timestamp=datetime.now())
+    fill1 = FillEvent(
+        fill_id=FillId("f1"), order_id=OrderId("o1"), account_id=AccountId("acc1"),
+        side=OrderSide.BUY, qty=1, price=100.0, timestamp=datetime.now(),
+    )
     guard.record_fill(fill1, -50.0)
-    
-    fill2 = FillEvent(fill_id=FillId("f2"), order_id=OrderId("o2"), account_id=AccountId("acc1"), side=OrderSide.BUY, qty=1, price=100.0, timestamp=datetime.now())
+
+    fill2 = FillEvent(
+        fill_id=FillId("f2"), order_id=OrderId("o2"), account_id=AccountId("acc1"),
+        side=OrderSide.BUY, qty=1, price=100.0, timestamp=datetime.now(),
+    )
     guard.record_fill(fill2, -60.0)
-    
+
     allow, reason = guard.check_pre_order()
     assert allow is False
 
 def test_daily_loss_ignores_profits():
     guard = RiskGuard(max_daily_loss=100)
-    fill = FillEvent(fill_id=FillId("f1"), order_id=OrderId("o1"), account_id=AccountId("acc1"), side=OrderSide.BUY, qty=1, price=100.0, timestamp=datetime.now())
+    fill = FillEvent(
+        fill_id=FillId("f1"), order_id=OrderId("o1"), account_id=AccountId("acc1"),
+        side=OrderSide.BUY, qty=1, price=100.0, timestamp=datetime.now(),
+    )
     guard.record_fill(fill, 100.0)
     allow, reason = guard.check_pre_order()
     assert allow is True
 
 def test_reset_daily_clears_counter():
     guard = RiskGuard(max_daily_loss=100)
-    fill = FillEvent(fill_id=FillId("f1"), order_id=OrderId("o1"), account_id=AccountId("acc1"), side=OrderSide.BUY, qty=1, price=100.0, timestamp=datetime.now())
+    fill = FillEvent(
+        fill_id=FillId("f1"), order_id=OrderId("o1"), account_id=AccountId("acc1"),
+        side=OrderSide.BUY, qty=1, price=100.0, timestamp=datetime.now(),
+    )
     guard.record_fill(fill, -150.0)
     guard.reset_daily()
     allow, reason = guard.check_pre_order()

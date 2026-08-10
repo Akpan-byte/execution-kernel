@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -25,13 +25,10 @@ from execution_kernel.types import (
     OrderType,
     Position,
     PositionSnapshot,
-    Price,
-    Quantity,
     Quote,
     RiskCheck,
     Side,
     Symbol,
-    TimeInForce,
     WorkingOrder,
 )
 
@@ -68,7 +65,7 @@ class TestEnums:
 
 class TestMarketData:
     def test_bar_construction(self) -> None:
-        ts = datetime(2026, 8, 9, 10, 30, tzinfo=timezone.utc)
+        ts = datetime(2026, 8, 9, 10, 30, tzinfo=UTC)
         bar = Bar(
             timestamp=ts,
             open=45000.0,
@@ -93,7 +90,7 @@ class TestMarketData:
 
 class TestFill:
     def test_fill_signed_qty(self) -> None:
-        ts = datetime.now(timezone.utc)
+        ts = datetime.now(UTC)
         buy = Fill(
             fill_id=FillId("f1"),
             order_id=OrderId("o1"),
@@ -121,7 +118,7 @@ class TestFill:
         assert sell.signed_qty == -2
 
     def test_fill_validation(self) -> None:
-        ts = datetime.now(timezone.utc)
+        ts = datetime.now(UTC)
         with pytest.raises(ValueError, match="qty must be positive"):
             Fill(
                 fill_id=FillId("f1"),

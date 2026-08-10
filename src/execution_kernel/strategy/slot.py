@@ -12,8 +12,13 @@
 #   - Added abort_entry_attempt() and abort_flatten_attempt() so the kernel can
 #     roll back slot state when a broker placement/close fails, preventing the
 #     slot from being stuck ENTERING or permanently busy.
-# WHY: Slot lifecycle discipline is the core defence against double-entries,
-#      stale-fill races, and restart ambiguity on a live prop account.
+# 2026-08-10  qa-agent
+#   - Fixed realized-PnL sign for short positions in mark_entry_acked(): exits
+#     now use direction.sign so short profits are credited correctly.
+#   - Made abort_flatten_attempt() reset FLATTENING -> WORKING so callers do not
+#     have to mutate _state directly.
+# WHY: Short PnL was direction-inverted, and flatten-failure rollback should be
+#      encapsulated in the slot state machine.
 
 """Strategy slot state machine.
 
@@ -90,7 +95,11 @@ class StrategySlot:
                 self.avg_entry = (self.avg_entry * self.qty + price * qty) / new_qty
                 self.qty = new_qty
             else:
-                self.realized_pnl += (price - self.avg_entry) * min(qty, self.qty)
+                closing_qty = min(qty, self.qty)
+                # Direction-aware PnL: long exit profits when price > avg_entry;
+                # short exit profits when price < avg_entry.
+                assert self.side is not None
+                self.realized_pnl += self.side.sign * (price - self.avg_entry) * closing_qty
                 self.qty = max(0, self.qty - qty)
                 if self.qty == 0:
                     self.side = None
@@ -132,7 +141,9 @@ class StrategySlot:
         self._pending_actions = max(0, self._pending_actions - 1)
 
     def abort_flatten_attempt(self) -> None:
-        """Roll back pending-action count when a flatten request fails."""
+        """Roll back state and pending-action count when a flatten request fails."""
+        if self._state == SlotState.FLATTENING:
+            self._state = SlotState.WORKING
         self._pending_actions = max(0, self._pending_actions - 1)
 
     def to_dict(self) -> dict[str, object]:

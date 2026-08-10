@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -25,7 +26,6 @@ from execution_kernel.strategy_port import StrategyPort
 if TYPE_CHECKING:
     from execution_kernel.broker.adapter import BrokerAdapter
     from execution_kernel.events import BrokerEvent
-    from execution_kernel.feed.projectx_feed import ProjectXFeedAdapter
     from execution_kernel.interfaces import StrategyAdapter
 
 logger = logging.getLogger(__name__)
@@ -54,9 +54,9 @@ class KernelRunner:
     """Owns the event loop wiring strategy adapters to the kernel and broker."""
 
     kernel: ExecutionKernel
-    broker: "BrokerAdapter"
-    strategies: list["StrategyAdapter"] = field(default_factory=list)
-    slot_map: dict[str, "StrategyAdapter"] = field(default_factory=dict, repr=False)
+    broker: BrokerAdapter
+    strategies: list[StrategyAdapter] = field(default_factory=list)
+    slot_map: dict[str, StrategyAdapter] = field(default_factory=dict, repr=False)
     feed: Any = None
     poll_interval: float = 0.5
     _port: StrategyPort | None = field(default=None, repr=False)
@@ -69,36 +69,42 @@ class KernelRunner:
     def from_components(
         cls,
         kernel: ExecutionKernel,
-        broker: "BrokerAdapter",
-        strategies: list["StrategyAdapter"],
+        broker: BrokerAdapter,
+        strategies: list[StrategyAdapter],
         account_id: str | None = None,
-    ) -> "KernelRunner":
+    ) -> KernelRunner:
         """Build a runner and register each strategy against its broker account."""
         runner = cls(kernel=kernel, broker=broker, strategies=strategies)
         for strat in strategies:
-            if not strat.account and account_id:
+            if account_id and not getattr(strat, "account", None):
                 strat.account = account_id  # type: ignore[attr-defined]
             runner.slot_map[strat.tag] = strat
         return runner
 
-    def register_strategy(self, strategy: "StrategyAdapter", account_id: str | None = None) -> None:
+    def register_strategy(self, strategy: StrategyAdapter, account_id: str | None = None) -> None:
         self.strategies.append(strategy)
         if account_id and not getattr(strategy, "account", None):
             strategy.account = account_id  # type: ignore[attr-defined]
         self.slot_map[strategy.tag] = strategy
 
     async def _dispatch(self, commands: list[Any], slot_id: str) -> None:
+        port = self._port
+        if port is None:
+            logger.error("strategy port not initialised for slot %s", slot_id)
+            return
         for cmd in commands:
             if cmd is None:
                 continue
             try:
-                await self._port.submit_command(cmd)
+                await port.submit_command(cmd)
             except Exception:  # noqa: BLE001
                 logger.exception("command dispatch failed for slot %s", slot_id)
 
     async def _on_bar(self, bar: Any) -> None:
         for strategy in self.strategies:
-            slot_id = f"{strategy.tag}:{bar.symbol or strategy.symbol}"
+            bar_symbol = getattr(bar, "symbol", None)
+            strat_symbol = getattr(strategy, "symbol", None)
+            slot_id = f"{strategy.tag}:{bar_symbol or strat_symbol}"
             ctx = KernelContext(slot_id=slot_id, _slots=self.kernel._slots)
             commands = await strategy.on_bar(bar, ctx)
             await self._dispatch(commands, slot_id)
@@ -126,10 +132,8 @@ class KernelRunner:
         finally:
             self._shutdown.set()
             event_task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await event_task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
 
     async def _run_live(self) -> None:
         while not self._shutdown.is_set():

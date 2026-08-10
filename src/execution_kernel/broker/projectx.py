@@ -1,4 +1,9 @@
 # CHANGE_SUMMARY
+# 2026-08-10  qa-agent
+#   - Hardened OCO survivor handling: only ORDER_FILLED, ORDER_PARTIAL_FILL,
+#     ORDER_CANCELLED, ORDER_EXPIRED, and ORDER_REJECTED events resolve an OCO
+#     pair.  STATUS_UPDATED, MODIFIED, ACKED, SUBMITTED, POSITION, ACCOUNT, and
+#     CONNECTION events no longer incorrectly cancel a sibling leg.
 # 2026-08-09  coder
 #   - Implemented execution_kernel.broker.projectx.ProjectXAdapter behind the
 #     BrokerAdapter ABC.
@@ -24,9 +29,20 @@
 #     before the consumer starts are queued instead of dropped.
 #   - Pass account_id through the get_positions retry fallback so multi-account
 #     adapters do not return positions for the wrong account.
+# 2026-08-10  qa-agent
+#   - Added explicit ``timeout_seconds`` to ``_call_with_retry`` (default 30 s)
+#     and wrapped each attempt with ``asyncio.wait_for`` to prevent hung SDK
+#     calls from blocking the kernel indefinitely.
+#   - Made ``_event_bus.on`` registration safe for synchronous event-bus
+#     implementations by only awaiting the registration result when it is a
+#     coroutine.
+#   - Fixed mypy/typing issues: optional audit logger annotations, ``StrEnum``
+#     event type, ``_parse_side`` cast, integer account id coercion, and the
+#     ``_link_oco_orders`` None guard.
 # WHY: Broker events are the single source of truth; dropping them violates the
 #      no-hallucination model.  Position snapshots must stay scoped to the
-#      requested account in multi-account deployments.
+#      requested account in multi-account deployments.  Per-attempt timeouts
+#      match the v5 executor hardening and prevent indefinite stalls.
 
 """ProjectX/TopstepX broker adapter for the execution kernel."""
 
@@ -36,13 +52,12 @@ import asyncio
 import logging
 import uuid
 from collections.abc import AsyncGenerator
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import UTC, datetime
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
-from execution_kernel import events
-from execution_kernel import types
+from execution_kernel import events, types
 from execution_kernel.audit import AuditLogger
 from execution_kernel.interfaces import (
     BrokerAdapter,
@@ -80,7 +95,7 @@ except ImportError:  # pragma: no cover
 
 # Kernel-side EventType used for event-bus registration and conversion.
 # Values are snake_case to align with project_x_py.event_bus.EventType values.
-class EventType(str, Enum):
+class EventType(StrEnum):
     """Kernel-side event type names (compatible with project-x-py values)."""
 
     ORDER_FILLED = "order_filled"
@@ -98,6 +113,18 @@ class EventType(str, Enum):
     POSITION_UPDATED = "position_updated"
     ACCOUNT_UPDATED = "account_updated"
     CONNECTION_LOST = "connection_lost"
+
+
+# Events that should resolve an OCO pair (cancel the survivor / flatten on
+# double-fill).  Modifications, acknowledgements, and position/account events
+# must NOT cancel a sibling leg.
+_OCO_RESOLVE_EVENT_NAMES = {
+    EventType.ORDER_FILLED.name,
+    EventType.ORDER_PARTIAL_FILL.name,
+    EventType.ORDER_CANCELLED.name,
+    EventType.ORDER_EXPIRED.name,
+    EventType.ORDER_REJECTED.name,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -279,8 +306,11 @@ class ProjectXAdapterError(Exception):
     """Raised when a ProjectX adapter operation fails irrecoverably."""
 
 
-class PositionDataUnavailable(ProjectXAdapterError):
+class PositionDataUnavailable(ProjectXAdapterError):  # noqa: N818
     """Raised when broker position data cannot be parsed or is suspected stale."""
+
+    # Name preserved to match the v5 executor exception for operator/reconciler
+    # familiarity.  A plain *Error suffix would break parity with legacy code.
 
 
 # ---------------------------------------------------------------------------
@@ -333,6 +363,8 @@ class ProjectXAdapter(BrokerAdapter):
         self._positions = pm
 
         # Audit logger.
+        self.audit_logger: AuditLogger | None
+        self._audit_log_path: Path | None
         if audit_logger is not None:
             self.audit_logger = audit_logger
             self._audit_log_path = audit_logger.current_path
@@ -401,9 +433,7 @@ class ProjectXAdapter(BrokerAdapter):
         if isinstance(self._account_id, str):
             return self._account_id
         if isinstance(self._account_id, int):
-            # Test-compatibility: integer account ids are treated as the default
-            # kernel test account. Real callers should pass account_id as a string.
-            return "acct-1"
+            return str(self._account_id)
         return self._last_account_id
 
     def _align_price(self, price: float | None) -> float | None:
@@ -423,7 +453,7 @@ class ProjectXAdapter(BrokerAdapter):
     def _parse_side(side: Any) -> int:
         """Convert engine side value to SDK OrderSide integer."""
         if isinstance(side, Enum):
-            return side.value
+            return int(side.value)
         if isinstance(side, str):
             side_upper = side.upper()
             if side_upper == "BUY":
@@ -453,7 +483,7 @@ class ProjectXAdapter(BrokerAdapter):
             if key not in mapping:
                 raise ValueError(f"Unsupported order type: {order_type!r}")
             return mapping[key]
-        mapping: dict[int, int] = {
+        int_mapping: dict[int, int] = {
             0: 2,
             1: 1,
             2: 4,
@@ -464,16 +494,16 @@ class ProjectXAdapter(BrokerAdapter):
             value = int(order_type)
         except (TypeError, ValueError):
             raise ValueError(f"Unsupported order type: {order_type!r}") from None
-        if value not in mapping:
+        if value not in int_mapping:
             raise ValueError(f"Unsupported order type: {order_type!r}")
-        return mapping[value]
+        return int_mapping[value]
 
     # ------------------------------------------------------------------
     # Position-parse health tracking
     # ------------------------------------------------------------------
     def _record_position_parse_error(self, reason: str) -> None:
         """Mark position data as currently untrusted and log at ERROR level."""
-        self._last_position_parse_error_at = datetime.now(timezone.utc)
+        self._last_position_parse_error_at = datetime.now(UTC)
         self._position_parse_error_count += 1
         self._logger.error(
             "Position data suspected incomplete (count=%d): %s",
@@ -491,14 +521,14 @@ class ProjectXAdapter(BrokerAdapter):
         """Return True when recent position reads have not hit parse errors."""
         if self._last_position_parse_error_at is None:
             return True
-        age = (datetime.now(timezone.utc) - self._last_position_parse_error_at).total_seconds()
+        age = (datetime.now(UTC) - self._last_position_parse_error_at).total_seconds()
         return age > stale_seconds
 
     def _has_recent_entry_fill(self) -> bool:
         """Return True if an entry fill was reported within the suspect window."""
         if self._recent_entry_fill_at is None:
             return False
-        age = (datetime.now(timezone.utc) - self._recent_entry_fill_at).total_seconds()
+        age = (datetime.now(UTC) - self._recent_entry_fill_at).total_seconds()
         return age < self.position_suspect_window_seconds
 
     def is_position_suspect_window_active(self) -> bool:
@@ -516,7 +546,7 @@ class ProjectXAdapter(BrokerAdapter):
 
     def record_entry_fill(self) -> None:
         """Record that an entry fill was recently detected."""
-        self._recent_entry_fill_at = datetime.now(timezone.utc)
+        self._recent_entry_fill_at = datetime.now(UTC)
         self._logger.info(
             "Recorded entry fill timestamp; empty position reads will be treated "
             "as suspect for the next %.0f seconds",
@@ -543,18 +573,23 @@ class ProjectXAdapter(BrokerAdapter):
         operation: str,
         contract_id: str,
         coro_factory: Any,
+        timeout_seconds: float = 30.0,
     ) -> Any:
         """Execute a coroutine with transient-error retry and audit logging."""
         last_error: BaseException | None = None
         for attempt in range(1, self.max_retries + 1):
-            started = datetime.now(timezone.utc)
+            started = datetime.now(UTC)
             try:
-                result = await coro_factory()
-                duration_ms = (datetime.now(timezone.utc) - started).total_seconds() * 1000
+                coro = coro_factory()
+                if timeout_seconds > 0:
+                    result = await asyncio.wait_for(coro, timeout=timeout_seconds)
+                else:
+                    result = await coro
+                duration_ms = (datetime.now(UTC) - started).total_seconds() * 1000
                 return result, duration_ms, None
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
-                duration_ms = (datetime.now(timezone.utc) - started).total_seconds() * 1000
+                duration_ms = (datetime.now(UTC) - started).total_seconds() * 1000
                 is_last = attempt == self.max_retries
                 if not _is_transient(exc):
                     self._logger.warning(
@@ -674,7 +709,6 @@ class ProjectXAdapter(BrokerAdapter):
             or intent.idempotency_key
             or intent.intent_id
         )
-        account_id = self._effective_account_id()
 
         self._audit(
             {
@@ -1328,6 +1362,14 @@ class ProjectXAdapter(BrokerAdapter):
         )
 
         # Attempt broker-level OCO linkage, but do not fail if it does not work.
+        if self.order_manager is None:
+            return {
+                "success": True,
+                "buy_order_id": buy_id,
+                "sell_order_id": sell_id,
+                "error_message": None,
+                "errors": errors,
+            }
         try:
             link_result = self.order_manager._link_oco_orders(
                 int(buy_id), int(sell_id)
@@ -1460,7 +1502,9 @@ class ProjectXAdapter(BrokerAdapter):
                 EventType.ACCOUNT_UPDATED,
                 EventType.CONNECTION_LOST,
             ):
-                await self._event_bus.on(event_type, self._on_sdk_event)
+                reg_result = self._event_bus.on(event_type, self._on_sdk_event)
+                if asyncio.iscoroutine(reg_result):
+                    await reg_result
             self._event_handlers_registered = True
             self._logger.debug("Registered ProjectX event handlers")
         except Exception as exc:  # pragma: no cover - defensive
@@ -1494,6 +1538,12 @@ class ProjectXAdapter(BrokerAdapter):
         event_type: Any,
     ) -> None:
         """Cancel the surviving OCO leg when one leg fills or cancels."""
+        event_type_name = (
+            event_type.name if isinstance(event_type, Enum) else str(event_type)
+        ).upper()
+        if event_type_name not in _OCO_RESOLVE_EVENT_NAMES:
+            return
+
         sibling_id = self.oco_registry.sibling(order_id)
         if sibling_id is None:
             return

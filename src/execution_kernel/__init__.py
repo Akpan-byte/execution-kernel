@@ -18,6 +18,97 @@ Python with no external SDK imports.
 
 from __future__ import annotations
 
+# Account model.
+from execution_kernel.account.account import Account, AccountGroup
+from execution_kernel.account.capacity import CapacityAllocator
+from execution_kernel.account.registry import AccountRegistry
+
+# Audit logging.
+from execution_kernel.audit import AuditLogger
+
+# Broker adapters.
+from execution_kernel.broker.adapter import BrokerAdapter as BrokerAdapterBase
+from execution_kernel.broker.paper import PaperBrokerAdapter
+from execution_kernel.broker.projectx import ProjectXAdapter
+from execution_kernel.broker.rithmic import RithmicAdapter
+from execution_kernel.broker.tradovate import TradovateAdapter
+
+# Configuration and journal (pure-Python).
+from execution_kernel.config import ConfigValidationError, KernelConfig
+
+# Event model (pure-Python).
+from execution_kernel.events import (
+    AccountSnapshotReceived,
+    BarEvent,
+    BrokerEvent,
+    ConnectionLost,
+    Event,
+    KernelEvent,
+    OrderAcked,
+    OrderCancelled,
+    OrderFilled,
+    OrderRejected,
+    OrderStatusUpdated,
+    OrderSubmitted,
+    PositionSnapshotReceived,
+    QuoteEvent,
+    StrategyEvent,
+)
+
+# Market data feeds.
+from execution_kernel.feed.adapter import MarketDataAdapter as MarketDataAdapterBase
+from execution_kernel.feed.projectx_feed import ProjectXFeedAdapter
+
+# Abstract interfaces (pure-Python).
+from execution_kernel.interfaces import (
+    BrokerAdapter,
+    CancelResult,
+    CloseResult,
+    MarketDataAdapter,
+    ModifyResult,
+    OrderIntent,
+    OrderResult,
+    OrderUpdate,
+    StrategyAdapter,
+    StrategyContext,
+    SubscribeResult,
+)
+from execution_kernel.journal import EventJournal, JournalError, JournalRecord, Snapshot
+
+# Main orchestrator and strategy-facing port.
+from execution_kernel.kernel import ExecutionKernel
+
+# Lifecycle managers.
+from execution_kernel.lifecycle.fill_detector import FillDetector
+from execution_kernel.lifecycle.oco_registry import OCORegistry
+from execution_kernel.lifecycle.order_manager import OrderManager
+from execution_kernel.lifecycle.position_manager import PositionManager
+from execution_kernel.lifecycle.reconciler import Reconciler
+from execution_kernel.lifecycle.stop_sync import StopSyncEngine
+from execution_kernel.logging.audit import AuditLogger as LoggingAuditLogger
+
+# Risk and capacity.
+from execution_kernel.risk.capacity import RiskCapacity
+from execution_kernel.risk.guard import RiskGuard
+
+# Operational runner / replay feeder.
+from execution_kernel.runner import BarFeeder, KernelRunner
+
+# Strategy adapters and commands.
+from execution_kernel.strategy.adapter import StrategyAdapter as StrategyAdapterBase
+from execution_kernel.strategy.commands import (
+    EnterPosition,
+    FlattenSlot,
+    ModifyStops,
+    ScaleIn,
+    StrategyCommand,
+)
+from execution_kernel.strategy.context import KernelContext
+from execution_kernel.strategy.nitro_crt import NitroCrtAdapter
+from execution_kernel.strategy.orb_v5 import OrbTFTuning, OrbV5Adapter
+from execution_kernel.strategy.slot import StrategySlot
+from execution_kernel.strategy_port import StrategyPort
+
 # Core types (pure-Python, no SDK imports).
 from execution_kernel.types import (
     AccountId,
@@ -41,97 +132,6 @@ from execution_kernel.types import (
     TimeInForce,
     WorkingOrder,
 )
-
-# Event model (pure-Python).
-from execution_kernel.events import (
-    AccountSnapshotReceived,
-    BarEvent,
-    BrokerEvent,
-    ConnectionLost,
-    Event,
-    KernelEvent,
-    OrderAcked,
-    OrderCancelled,
-    OrderFilled,
-    OrderRejected,
-    OrderStatusUpdated,
-    OrderSubmitted,
-    PositionSnapshotReceived,
-    QuoteEvent,
-    StrategyEvent,
-)
-
-# Abstract interfaces (pure-Python).
-from execution_kernel.interfaces import (
-    BrokerAdapter,
-    CancelResult,
-    CloseResult,
-    MarketDataAdapter,
-    ModifyResult,
-    OrderIntent,
-    OrderResult,
-    OrderUpdate,
-    StrategyAdapter,
-    StrategyContext,
-    SubscribeResult,
-)
-
-# Configuration and journal (pure-Python).
-from execution_kernel.config import ConfigValidationError, KernelConfig
-from execution_kernel.journal import EventJournal, JournalError, JournalRecord, Snapshot
-
-# Audit logging.
-from execution_kernel.audit import AuditLogger
-from execution_kernel.logging.audit import AuditLogger as LoggingAuditLogger
-
-# Main orchestrator and strategy-facing port.
-from execution_kernel.kernel import ExecutionKernel
-from execution_kernel.strategy_port import StrategyPort
-
-# Account model.
-from execution_kernel.account.account import Account, AccountGroup
-from execution_kernel.account.capacity import CapacityAllocator
-from execution_kernel.account.registry import AccountRegistry
-
-# Broker adapters.
-from execution_kernel.broker.adapter import BrokerAdapter as BrokerAdapterBase
-from execution_kernel.broker.paper import PaperBrokerAdapter
-from execution_kernel.broker.projectx import ProjectXAdapter
-from execution_kernel.broker.rithmic import RithmicAdapter
-from execution_kernel.broker.tradovate import TradovateAdapter
-
-# Market data feeds.
-from execution_kernel.feed.adapter import MarketDataAdapter as MarketDataAdapterBase
-from execution_kernel.feed.projectx_feed import ProjectXFeedAdapter
-
-# Lifecycle managers.
-from execution_kernel.lifecycle.fill_detector import FillDetector
-from execution_kernel.lifecycle.oco_registry import OCORegistry
-from execution_kernel.lifecycle.order_manager import OrderManager
-from execution_kernel.lifecycle.position_manager import PositionManager
-from execution_kernel.lifecycle.reconciler import Reconciler
-from execution_kernel.lifecycle.stop_sync import StopSyncEngine
-
-# Risk and capacity.
-from execution_kernel.risk.capacity import RiskCapacity
-from execution_kernel.risk.guard import RiskGuard
-
-# Strategy adapters and commands.
-from execution_kernel.strategy.adapter import StrategyAdapter as StrategyAdapterBase
-from execution_kernel.strategy.commands import (
-    EnterPosition,
-    FlattenSlot,
-    ModifyStops,
-    ScaleIn,
-    StrategyCommand,
-)
-from execution_kernel.strategy.context import KernelContext
-from execution_kernel.strategy.nitro_crt import NitroCrtAdapter
-from execution_kernel.strategy.orb_v5 import OrbTFTuning, OrbV5Adapter
-from execution_kernel.strategy.slot import StrategySlot
-
-# Operational runner / replay feeder.
-from execution_kernel.runner import BarFeeder, KernelRunner
 
 __version__ = "0.1.0"
 

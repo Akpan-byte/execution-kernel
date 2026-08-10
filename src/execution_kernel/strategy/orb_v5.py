@@ -6,15 +6,25 @@
 #   - Ported the core TF state machine from v5/strategy_engine.py into the
 #     adapter. Emits EnterPosition/ModifyStops/FlattenSlot commands down to
 #     the kernel instead of placing orders directly.
-# WHY: The kernel must be able to run the existing v5 ORB strategy in paper
-#      mode before anything goes live, matching the legacy engine's decisions
-#      trade-for-trade.
+# 2026-08-10  qa-agent
+#   - Completed the trailing-stop and re-entry math to match legacy v5:
+#     R-multiple step trail (trig/sint/lock), flatten on virtual-SL breach,
+#     re-entry transitions, and session-end flatten.
+#   - Added entry_price/virtual_sl/direction to per-slot state so the adapter
+#     can ratchet stops and emit ModifyStops updates to the kernel.
+#   - Added session_end_min guard (default 16:00) to mirror legacy session
+#     close behaviour.
+#   - Fixed mypy warnings around None comparisons and widened command types.
+# WHY: The previous implementation only wired the initial entry; the trailing
+#      stop branch was a no-op stub and re-entry was unreachable. Paper parity
+#      requires the full lifecycle.
 
 """v5 ORB strategy adapter for the execution kernel."""
 
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -22,6 +32,8 @@ from typing import Any
 from execution_kernel.interfaces import StrategyAdapter, StrategyContext
 from execution_kernel.strategy.commands import (
     EnterPosition,
+    FlattenSlot,
+    ModifyStops,
     StrategyCommand,
 )
 from execution_kernel.types import (
@@ -61,6 +73,9 @@ class _OrbSlotState:
     peak: float | None = None
     trough: float | None = None
     session_date: str | None = None
+    entry_price: float | None = None
+    virtual_sl: float | None = None
+    direction: Direction | None = None
 
 
 class OrbV5Adapter(StrategyAdapter):
@@ -86,6 +101,7 @@ class OrbV5Adapter(StrategyAdapter):
         max_entries: int = 12,
         max_size: int = 1,
         account: str | None = None,
+        session_end_min: int = 960,
     ) -> None:
         self.symbol = symbol
         self._tag = tag
@@ -98,6 +114,7 @@ class OrbV5Adapter(StrategyAdapter):
         self.max_entries = max_entries
         self.max_size = max_size
         self.account = account
+        self.session_end_min = session_end_min
         self._state = _OrbSlotState()
         self._or_bars: list[dict[str, float]] = []
         self._arm_ts: datetime | None = None
@@ -152,6 +169,22 @@ class OrbV5Adapter(StrategyAdapter):
             return commands
         st = self._state
 
+        # Guard: OR must be set before any state-machine comparisons.
+        if st.high is None or st.low is None or st.midpoint is None:
+            return commands
+        if st.buy_trigger is None or st.sell_trigger is None:
+            return commands
+        buy_trigger = st.buy_trigger
+        sell_trigger = st.sell_trigger
+
+        # Session-end hard flatten (mirror legacy 16:00 close).
+        if time_min >= self.session_end_min:
+            if st.state == "in_trade":
+                flatten = self._flatten("session_end", ts)
+                if flatten is not None:
+                    commands.append(flatten)
+            return commands
+
         if st.state == "flat":
             # Roll to a breakout state on a close beyond the raw OR level.
             # The buffered trigger is only used for re-entry, matching legacy v5.
@@ -165,40 +198,35 @@ class OrbV5Adapter(StrategyAdapter):
             confirmed = close > st.midpoint
             if touched and confirmed:
                 entry = self._enter(Direction.LONG, close, ts)
-                if entry:
+                if entry is not None:
                     commands.append(entry)
-                    st.state = "in_trade_long"
+                    st.state = "in_trade"
 
         elif st.state == "reentry_long":
-            if st.entries_taken < self.max_entries and close > st.buy_trigger:
+            if st.entries_taken < self.max_entries and close > buy_trigger:
                 entry = self._enter(Direction.LONG, close, ts)
-                if entry:
+                if entry is not None:
                     commands.append(entry)
-
-        elif st.state == "in_trade_long":
-            cmd = self._manage(Direction.LONG, close, high, low, ts)
-            if cmd:
-                commands.append(cmd)
+                    st.state = "in_trade"
 
         elif st.state == "break_short":
             touched = high >= st.midpoint
             confirmed = close < st.midpoint
             if touched and confirmed:
                 entry = self._enter(Direction.SHORT, close, ts)
-                if entry:
+                if entry is not None:
                     commands.append(entry)
-                    st.state = "in_trade_short"
+                    st.state = "in_trade"
 
         elif st.state == "reentry_short":
-            if st.entries_taken < self.max_entries and close < st.sell_trigger:
+            if st.entries_taken < self.max_entries and close < sell_trigger:
                 entry = self._enter(Direction.SHORT, close, ts)
-                if entry:
+                if entry is not None:
                     commands.append(entry)
+                    st.state = "in_trade"
 
-        elif st.state == "in_trade_short":
-            cmd = self._manage(Direction.SHORT, close, high, low, ts)
-            if cmd:
-                commands.append(cmd)
+        elif st.state == "in_trade":
+            commands.extend(self._manage(close, high, low, ts, buy_trigger, sell_trigger))
 
         return commands
 
@@ -207,16 +235,25 @@ class OrbV5Adapter(StrategyAdapter):
             return None
         st = self._state
         side = Side.BUY if direction == Direction.LONG else Side.SELL
-        stop_price = st.low if direction == Direction.LONG else st.high
-        stop_level = StopLevel(qty=self.max_size, price=stop_price, type="stop")
-        self._state.entries_taken += 1
         if direction == Direction.LONG:
-            self._state.peak = price
+            stop_price = st.low if st.low is not None else (price - self.sl_pts)
+            st.peak = price
+            st.trough = None
         else:
-            self._state.trough = price
+            stop_price = st.high if st.high is not None else (price + self.sl_pts)
+            st.peak = None
+            st.trough = price
+        st.entry_price = price
+        st.virtual_sl = stop_price
+        st.direction = direction
+        st.entries_taken += 1
         logger.info(
             "%s %s entry #%d @ %.2f sl=%.2f",
-            self.tag, direction.value, self._state.entries_taken, price, stop_price,
+            self.tag,
+            direction.value,
+            self._state.entries_taken,
+            price,
+            stop_price,
         )
         return EnterPosition(
             account=self.account,
@@ -228,26 +265,95 @@ class OrbV5Adapter(StrategyAdapter):
                 side=OrderSide.BUY if direction == Direction.LONG else OrderSide.SELL,
                 price=price,
             ),
-            stop_plan=StopPlan(levels=[stop_level]),
+            stop_plan=StopPlan(
+                levels=[StopLevel(qty=self.max_size, price=stop_price, type="fixed")]
+            ),
             tags={"strategy": self.tag, "entry_idx": str(self._state.entries_taken)},
         )
 
     def _manage(
-        self, direction: Direction, close: float, high: float, low: float, ts: datetime
-    ) -> StrategyCommand | None:
+        self,
+        close: float,
+        high: float,
+        low: float,
+        ts: datetime,
+        buy_trigger: float,
+        sell_trigger: float,
+    ) -> list[StrategyCommand]:
         """Trailing-stop ratchet + re-entry. Emits FlattenSlot on breach."""
+        commands: list[StrategyCommand] = []
         st = self._state
-        if direction == Direction.LONG:
-            prev = st.peak
-            st.peak = high if prev is None else max(prev, high)
-            distance = st.peak - close
-            if st.peak and close <= (st.peak - distance * (1.0 - self.lock)) and distance > 0:
-                pass
+        if st.direction is None or st.entry_price is None or st.virtual_sl is None:
+            return commands
+
+        sl_dist = abs(st.entry_price - st.virtual_sl)
+        old_sl = st.virtual_sl
+
+        if st.direction == Direction.LONG:
+            if st.peak is None or high > st.peak:
+                st.peak = high
+            if sl_dist > 0:
+                peak_r = (st.peak - st.entry_price) / sl_dist
+                if peak_r >= self.trig:
+                    steps = max(0, math.floor((peak_r - self.trig) / self.sint))
+                    locked_r = self.trig + steps * self.sint * self.lock
+                    new_sl = st.entry_price + locked_r * sl_dist
+                    if new_sl > st.virtual_sl:
+                        st.virtual_sl = new_sl
         else:
-            prev = st.trough
-            st.trough = low if prev is None else min(prev, low)
-            distance = close - st.trough
-        return None
+            if st.trough is None or low < st.trough:
+                st.trough = low
+            if sl_dist > 0:
+                trough_r = (st.entry_price - st.trough) / sl_dist
+                if trough_r >= self.trig:
+                    steps = max(0, math.floor((trough_r - self.trig) / self.sint))
+                    locked_r = self.trig + steps * self.sint * self.lock
+                    new_sl = st.entry_price - locked_r * sl_dist
+                    if new_sl < st.virtual_sl:
+                        st.virtual_sl = new_sl
+
+        # Check stop breach using the bar's full range.
+        stop_hit = (
+            (st.direction == Direction.LONG and low <= st.virtual_sl)
+            or (st.direction == Direction.SHORT and high >= st.virtual_sl)
+        )
+        if stop_hit:
+            flatten = self._flatten("trailing_stop", ts)
+            if flatten is not None:
+                commands.append(flatten)
+            # Re-entry transition if price is still beyond the trigger zone.
+            if st.entries_taken < self.max_entries:
+                if st.direction == Direction.LONG and close > buy_trigger:
+                    st.state = "reentry_long"
+                elif st.direction == Direction.SHORT and close < sell_trigger:
+                    st.state = "reentry_short"
+                else:
+                    st.state = "done"
+            else:
+                st.state = "done"
+            return commands
+
+        # Ratchet kernel stop plan when the virtual stop moved.
+        if st.virtual_sl != old_sl:
+            commands.append(
+                ModifyStops(
+                    slot_id=self._slot_id(),
+                    stop_plan=StopPlan(
+                        levels=[
+                            StopLevel(
+                                qty=self.max_size, price=st.virtual_sl, type="fixed"
+                            )
+                        ]
+                    ),
+                )
+            )
+
+        return commands
+
+    def _flatten(self, reason: str, ts: datetime) -> StrategyCommand | None:
+        """Emit a FlattenSlot command for the current position."""
+        logger.info("%s flatten reason=%s at %s", self.tag, reason, ts.isoformat())
+        return FlattenSlot(slot_id=self._slot_id(), reason=reason)
 
     # -- StrategyAdapter API --------------------------------------------------
 

@@ -3,13 +3,21 @@
 #   - Created execution_kernel.audit rotating JSONL audit logger.
 #   - Supports append, rotation by lines/bytes, retention, gzip, iteration,
 #     async append, context manager lifecycle, and atomic streaming writes.
-# WHY: Every broker RPC and kernel decision must be auditable and durable.
+# 2026-08-10  kilo
+#   - Added docstrings for public property and magic methods; fixed E501.
+#   - Wrote rotated segments atomically via _atomic_write to avoid partial
+#     segment files on crash.
+# 2026-08-10  qa-agent
+#   - Implemented the missing _atomic_write helper that rotate() was calling.
+# WHY: rotate() referenced a method that did not exist, breaking every audit
+#      rotation path and failing the audit test suite.
 
 """Rotating JSON Lines audit logger."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import json
 import os
@@ -17,7 +25,7 @@ import shutil
 import tempfile
 import threading
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -51,12 +59,13 @@ class AuditLogger:
 
     @property
     def current_path(self) -> Path:
+        """Return the path to the active audit log file."""
         return self._current_path
 
     @staticmethod
     def build_path(base_dir: Path, prefix: str, timestamp: datetime | None = None) -> Path:
         """Build an audit file path using ``<prefix>-<YYYYMMDD>.jsonl``."""
-        ts = timestamp or datetime.now(timezone.utc)
+        ts = timestamp or datetime.now(UTC)
         date_stamp = ts.strftime("%Y%m%d")
         return Path(base_dir) / f"{prefix}-{date_stamp}.jsonl"
 
@@ -86,9 +95,7 @@ class AuditLogger:
             if lines >= self._max_segment_lines:
                 return True
         size = self._current_path.stat().st_size
-        if size >= self._max_segment_bytes:
-            return True
-        return False
+        return size >= self._max_segment_bytes
 
     def _atomic_append(self, path: Path, line: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -104,10 +111,24 @@ class AuditLogger:
                 dst.write(line)
             os.replace(tmp, path)
         except OSError:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp)
-            except OSError:
-                pass
+            raise
+
+    def _atomic_write(self, path: Path, payload: bytes) -> None:
+        """Write ``payload`` to ``path`` atomically via a temporary file."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=path.name + ".tmp-",
+        )
+        try:
+            with os.fdopen(fd, "wb") as dst:
+                dst.write(payload)
+            os.replace(tmp, path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
             raise
 
     def rotate(self) -> Path | None:
@@ -115,13 +136,11 @@ class AuditLogger:
         with self._lock:
             if not self._current_path.exists():
                 return None
-            timestamp = datetime.now(timezone.utc)
+            timestamp = datetime.now(UTC)
             segment_path = self._base_dir / self._segment_name(timestamp)
             data = self._current_path.read_bytes()
-            if self._gzip_segments:
-                segment_path.write_bytes(gzip.compress(data))
-            else:
-                segment_path.write_bytes(data)
+            segment_payload = gzip.compress(data) if self._gzip_segments else data
+            self._atomic_write(segment_path, segment_payload)
             self._current_path.unlink()
             self._enforce_retention()
             return segment_path
@@ -130,10 +149,8 @@ class AuditLogger:
         segments = self._list_segments()
         while len(segments) > self._retention_segments:
             oldest = segments.pop()
-            try:
+            with contextlib.suppress(OSError):
                 oldest.unlink()
-            except OSError:
-                pass
 
     def _rotate_if_needed(self) -> Path | None:
         if not self._should_rotate():
@@ -146,7 +163,7 @@ class AuditLogger:
         if not isinstance(record, dict):
             raise TypeError("record must be a dict")
         enriched = dict(record)
-        enriched["_logged_at"] = datetime.now(timezone.utc).isoformat()
+        enriched["_logged_at"] = datetime.now(UTC).isoformat()
         line = json.dumps(enriched, default=str) + "\n"
         with self._lock:
             self._atomic_append(self._current_path, line.encode("utf-8"))
@@ -163,17 +180,28 @@ class AuditLogger:
             self._closed = True
 
     def __enter__(self) -> AuditLogger:
+        """Enter the context manager."""
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: Any,
+        exc: Any,
+        tb: Any,
+    ) -> None:
+        """Close the logger when exiting the context manager."""
         self.close()
 
     def __len__(self) -> int:
+        """Return the number of records in the active log file."""
         if not self._current_path.exists():
             return 0
-        return sum(1 for line in self._current_path.read_text(encoding="utf-8").splitlines() if line)
+        return sum(
+            1 for line in self._current_path.read_text(encoding="utf-8").splitlines() if line
+        )
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
+        """Iterate over records in the active log file."""
         if not self._current_path.exists():
             return iter([])
         records = []

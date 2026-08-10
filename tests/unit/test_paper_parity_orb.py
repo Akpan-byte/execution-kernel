@@ -3,8 +3,15 @@
 #   - Added Phase 8 paper-parity test: runs the legacy v5 ORB engine and the
 #     kernel OrbV5Adapter over identical synthetic bars and asserts the kernel
 #     commits to the same direction as legacy on breakout bars.
+# 2026-08-10  qa-agent
+#   - Replaced hard-coded /tmp data directory with a unique tempfile path
+#     to avoid cross-test state pollution.
+# 2026-08-10  qa-agent
+#   - Updated slot-id lookup to the new account-scoped format
+#     (kernel_id:account_id:tag:symbol).
 # WHY: Migration acceptance — the kernel ORB must not diverge in signal
 #      direction before anything goes live.
+# WHY: Slot IDs now include account_id to prevent cross-account contamination.
 
 """Paper parity: legacy v5 ORB vs kernel OrbV5Adapter."""
 
@@ -13,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 from pathlib import Path
+from tempfile import mkdtemp
 
 from v5.strategy_engine import StrategyConfig as V5StrategyConfig
 from v5.strategy_engine import StrategyProcessor
@@ -147,7 +155,7 @@ def test_paper_parity_long_direction_matches() -> None:
 def test_paper_broker_creates_kernel_slot() -> None:
     """End-to-end: kernel + paper broker + ORB adapter create a managed slot."""
     bars = _synthetic_bars(n=60)
-    cfg = KernelConfig(data_dir=Path("/tmp/ek-parity-fill"))
+    cfg = KernelConfig(data_dir=Path(mkdtemp(prefix="ek-parity-fill-")))
     kernel = ExecutionKernel(config=cfg, kernel_id="parity-fill")
     from execution_kernel.account.account import Account
 
@@ -165,7 +173,7 @@ def test_paper_broker_creates_kernel_slot() -> None:
     finally:
         loop.close()
 
-    slot_id = f"{kernel.kernel_id}:ORB_V5:NQ"
+    slot_id = f"{kernel.kernel_id}:paper:ORB_V5:NQ"
     sealed = kernel.get_slot(slot_id)
     assert sealed is not None, "ORB adapter should have created a kernel slot"
     assert sealed.strategy_tag == "ORB_V5"

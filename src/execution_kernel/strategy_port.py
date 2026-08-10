@@ -27,18 +27,18 @@ logger = logging.getLogger(__name__)
 class StrategyPort:
     """The interface strategies use to submit commands to the kernel."""
 
-    def __init__(self, kernel: "ExecutionKernel") -> None:
+    def __init__(self, kernel: ExecutionKernel) -> None:
         self._kernel = kernel
 
     @property
     def kernel_id(self) -> str:
         return self._kernel.kernel_id
 
-    async def submit_command(self, command: "StrategyCommand") -> list[dict[str, Any]]:
+    async def submit_command(self, command: StrategyCommand) -> list[dict[str, Any]]:
         """Submit a strategy command to the kernel and return results."""
         return await self._kernel.execute_command(command)
 
-    def kernel(self) -> "ExecutionKernel":
+    def kernel(self) -> ExecutionKernel:
         return self._kernel
 
 

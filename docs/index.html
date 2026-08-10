@@ -1,3 +1,16 @@
+<!-- CHANGE_SUMMARY
+2026-08-10  kilo
+  - Hardened dashboard against XSS by escaping all dynamic text before DOM insertion.
+  - Made numeric rendering defensive (avg_entry, equity, daily loss) so null/undefined
+    values do not throw and blank the tables.
+  - Changed API URL input from type=url to type=text so operators can type host:port
+    without a scheme.
+  - Added basic duplicate-error suppression so a failed API endpoint does not flood
+    the event log every 5 seconds.
+  - Added a Clear Log button.
+WHY: Dashboard UI QA pass — fix trivial correctness/safety issues while reporting
+     larger missing CRUD/WebSocket/positions gaps to the user.
+-->
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -44,7 +57,7 @@
       align-items: center;
       gap: 0.5rem;
     }
-    input[type="url"] {
+    input[type="text"] {
       background: var(--panel);
       border: 1px solid var(--border);
       color: var(--text);
@@ -130,9 +143,10 @@
     <h1>Execution Kernel Dashboard</h1>
     <div class="config">
       <label for="apiUrl">API URL</label>
-      <input id="apiUrl" type="url" placeholder="http://localhost:8000" />
+      <input id="apiUrl" type="text" placeholder="http://localhost:8000" />
       <button id="saveUrl">Save</button>
       <button id="refreshNow">Refresh</button>
+      <button id="clearLog">Clear Log</button>
     </div>
   </header>
 
@@ -191,12 +205,43 @@
     document.getElementById('apiUrl').value = apiUrl;
 
     const logEl = document.getElementById('log');
+    const lastErrors = new Map(); // endpoint -> last error message + timestamp
     function log(msg, type = 'info') {
       const entry = document.createElement('div');
       entry.className = `log-entry ${type}`;
       entry.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
       logEl.prepend(entry);
       while (logEl.children.length > 100) logEl.lastChild.remove();
+    }
+
+    function shouldLogError(endpoint, msg) {
+      const now = Date.now();
+      const last = lastErrors.get(endpoint);
+      if (last && last.msg === msg && now - last.ts < 30000) return false;
+      lastErrors.set(endpoint, { msg, ts: now });
+      return true;
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    }
+
+    function fmtNum(n, digits = 2) {
+      const val = Number(n);
+      return Number.isFinite(val) ? val.toFixed(digits) : '—';
+    }
+
+    function setText(id, text) {
+      document.getElementById(id).textContent = text;
+    }
+
+    function setHtml(id, html) {
+      document.getElementById(id).innerHTML = html;
     }
 
     async function api(method, path, body = null) {
@@ -217,38 +262,39 @@
     async function refresh() {
       try {
         const health = await api('GET', '/health');
-        document.getElementById('kernelId').textContent = health.kernel || '—';
-        document.getElementById('health').innerHTML = badge('ok', 'ok');
+        setText('kernelId', health.kernel || '—');
+        setHtml('health', badge('ok', 'ok'));
       } catch (err) {
-        document.getElementById('health').innerHTML = badge('down', 'danger');
-        log(`Health check failed: ${err.message}`, 'error');
+        setHtml('health', badge('down', 'danger'));
+        const msg = `Health check failed: ${err.message}`;
+        if (shouldLogError('/health', msg)) log(msg, 'error');
         return;
       }
 
       try {
         const monitor = await api('GET', '/monitor');
-        document.getElementById('lastUpdate').textContent = monitor.time || new Date().toISOString();
-        const ks = monitor.kill_switch;
-        document.getElementById('killStatus').innerHTML = ks ? badge('ACTIVE', 'danger') : badge('armed', 'ok');
-        document.getElementById('dailyLoss').textContent = (monitor.daily_realized_loss ?? 0).toFixed(2);
-        document.getElementById('equity').textContent = (monitor.equity ?? 0).toFixed(2);
+        setText('lastUpdate', monitor.time || new Date().toISOString());
+        setHtml('killStatus', monitor.kill_switch ? badge('ACTIVE', 'danger') : badge('armed', 'ok'));
+        setText('dailyLoss', fmtNum(monitor.daily_realized_loss));
+        setText('equity', fmtNum(monitor.equity));
 
         const accounts = monitor.accounts || [];
-        document.getElementById('accountsBody').innerHTML = accounts.length
-          ? accounts.map(a => `<tr><td>${a.account_id}</td><td>${a.name}</td><td>${a.broker}</td><td>${a.adapter ? 'yes' : 'no'}</td></tr>`).join('')
-          : '<tr><td colspan="4" class="empty">No accounts</td></tr>';
+        setHtml('accountsBody', accounts.length
+          ? accounts.map(a => `<tr><td>${escapeHtml(a.account_id)}</td><td>${escapeHtml(a.name)}</td><td>${escapeHtml(a.broker)}</td><td>${a.adapter ? 'yes' : 'no'}</td></tr>`).join('')
+          : '<tr><td colspan="4" class="empty">No accounts</td></tr>');
 
         const slots = monitor.slots || [];
-        document.getElementById('slotsBody').innerHTML = slots.length
-          ? slots.map(s => `<tr><td>${s.slot_id}</td><td>${s.state}</td><td>${s.side || '-'}</td><td>${s.qty}</td><td>${s.avg_entry.toFixed(2)}</td></tr>`).join('')
-          : '<tr><td colspan="5" class="empty">No slots</td></tr>';
+        setHtml('slotsBody', slots.length
+          ? slots.map(s => `<tr><td>${escapeHtml(s.slot_id)}</td><td>${escapeHtml(s.state)}</td><td>${escapeHtml(s.side || '-')}</td><td>${escapeHtml(s.qty)}</td><td>${fmtNum(s.avg_entry)}</td></tr>`).join('')
+          : '<tr><td colspan="5" class="empty">No slots</td></tr>');
 
         const wiring = monitor.wiring || [];
-        document.getElementById('wiringBody').innerHTML = wiring.length
-          ? wiring.map(w => `<tr><td>${w.strategy_tag}</td><td>${w.account_id}</td><td>${w.symbol}</td><td>${w.enabled ? 'yes' : 'no'}</td></tr>`).join('')
-          : '<tr><td colspan="4" class="empty">No wiring</td></tr>';
+        setHtml('wiringBody', wiring.length
+          ? wiring.map(w => `<tr><td>${escapeHtml(w.strategy_tag)}</td><td>${escapeHtml(w.account_id)}</td><td>${escapeHtml(w.symbol)}</td><td>${w.enabled ? 'yes' : 'no'}</td></tr>`).join('')
+          : '<tr><td colspan="4" class="empty">No wiring</td></tr>');
       } catch (err) {
-        log(`Monitor fetch failed: ${err.message}`, 'error');
+        const msg = `Monitor fetch failed: ${err.message}`;
+        if (shouldLogError('/monitor', msg)) log(msg, 'error');
       }
     }
 
@@ -279,6 +325,11 @@
       } catch (err) {
         log(`Reset failed: ${err.message}`, 'error');
       }
+    });
+
+    document.getElementById('clearLog').addEventListener('click', () => {
+      logEl.innerHTML = '';
+      lastErrors.clear();
     });
 
     refresh();

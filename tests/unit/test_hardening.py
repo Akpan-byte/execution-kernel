@@ -7,8 +7,11 @@
 #     asserts no double-fill or position drift.
 #   - Set a hard test timeout (Hypothesis deadline) so runaway shrinking fails
 #     fast instead of hanging the suite.
-# WHY: Property/chaos coverage is the only way to catch lifecycle races,
-#      double-fill resurrection, and restart ambiguity on a live prop account.
+# 2026-08-10  qa-agent
+#   - Updated fill_series() helper to the new account-scoped slot-id format
+#     (kernel_id:account_id:tag:symbol).
+# WHY: Property/chaos helpers must match the kernel's new slot naming so future
+#      tests do not silently target a non-existent slot.
 
 """Hardening tests: property, chaos, and restart-mid-trade scenarios."""
 
@@ -113,7 +116,7 @@ def fill_series(
     fills: list[tuple[str, Side, int, float]],
 ) -> list[FillEvent]:
     """Build fills for a single make_fill slot id."""
-    slot_id = "k:orb:NQ"
+    slot_id = "k:a1:orb:NQ"
     return [
         make_fill(fid, slot_id, side, qty, price)
         for fid, side, qty, price in fills

@@ -9,8 +9,15 @@
 #   - Added CORS middleware so the static GitHub Pages dashboard can call the
 #     API. Origins are read from CORS_ORIGINS env var (comma-separated); default
 #     allows the GitHub Pages site, localhost, and 127.0.0.1.
+# 2026-08-10  kilo
+#   - Extended AccountCreate with credentials_ref, max_contracts, and
+#     daily_loss_limit to match the dashboard account spec.
+#   - Added DELETE /credentials/{account_id}/{name} endpoint.
+#   - Fixed PUT /credentials/{account_id}/{name} to accept the new secret in the
+#     request body (CredentialRotate) instead of as a URL query parameter, so
+#     secrets are not written to access logs or browser history.
 # WHY: Phase 10 — operators need a dashboard-facing REST surface over the
-#      ControlPlane facade.
+#      ControlPlane facade. Secrets must never travel in URLs or be logged.
 
 """FastAPI control plane for the execution kernel."""
 
@@ -44,6 +51,9 @@ class AccountCreate(BaseModel):
     account_id: str = Field(min_length=1)
     name: str = ""
     broker: str = ""
+    credentials_ref: str = ""
+    max_contracts: int = Field(default=0, ge=0)
+    daily_loss_limit: float = Field(default=0.0)
 
 
 class BindBroker(BaseModel):
@@ -54,6 +64,10 @@ class BindBroker(BaseModel):
 class CredentialSet(BaseModel):
     account_id: str = Field(min_length=1)
     name: str = Field(min_length=1)
+    secret: str = Field(min_length=1)
+
+
+class CredentialRotate(BaseModel):
     secret: str = Field(min_length=1)
 
 
@@ -100,7 +114,14 @@ class _Api:
 
         @app.post("/accounts")
         async def create_account(body: AccountCreate) -> dict[str, Any]:
-            result = plane.create_account(body.account_id, body.name, body.broker)
+            result = plane.create_account(
+                body.account_id,
+                body.name,
+                body.broker,
+                body.credentials_ref,
+                body.max_contracts,
+                body.daily_loss_limit,
+            )
             if not result["ok"]:
                 raise HTTPException(status_code=409, detail=result)
             return result
@@ -119,12 +140,22 @@ class _Api:
             return plane.set_credential(body.account_id, body.name, body.secret)
 
         @app.put("/credentials/{account_id}/{name}")
-        async def rotate_credential(account_id: str, name: str, secret: str) -> dict[str, Any]:
-            return plane.rotate_credential(account_id, name, secret)
+        async def rotate_credential(
+            account_id: str, name: str, body: CredentialRotate
+        ) -> dict[str, Any]:
+            return plane.rotate_credential(account_id, name, body.secret)
 
         @app.get("/credentials/{account_id}")
         async def list_credentials(account_id: str) -> list[dict[str, str]]:
             return plane.list_credentials(account_id)
+
+        @app.delete("/credentials/{account_id}/{name}")
+        async def delete_credential(account_id: str, name: str) -> dict[str, Any]:
+            try:
+                plane.credentials.delete(account_id, name)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            return {"ok": True, "account_id": account_id, "name": name}
 
         # -- kill switch ------------------------------------------------------
 

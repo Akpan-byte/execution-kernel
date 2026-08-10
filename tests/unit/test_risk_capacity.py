@@ -1,4 +1,3 @@
-import pytest
 from execution_kernel.risk.capacity import RiskCapacity
 
 # CHANGE_SUMMARY
@@ -44,3 +43,30 @@ def test_record_fill_close_cannot_go_negative():
     capacity.record_fill('YM', 2, is_closing=False)
     capacity.record_fill('YM', 5, is_closing=True)
     assert capacity.current_exposure('YM') == 0
+
+
+def test_current_exposure_unknown_symbol_is_zero():
+    capacity = RiskCapacity()
+    assert capacity.current_exposure('UNKNOWN') == 0
+
+
+def test_check_capacity_against_existing_exposure():
+    capacity = RiskCapacity(max_contracts_global=10)
+    capacity.record_fill('YM', 7, is_closing=False)
+    allow, reason = capacity.check_capacity('YM', 4)
+    assert allow is False
+    assert "global" in reason
+
+
+def test_check_capacity_exactly_at_limit():
+    capacity = RiskCapacity(max_contracts_global=10)
+    capacity.record_fill('YM', 7, is_closing=False)
+    allow, _ = capacity.check_capacity('ES', 3)
+    assert allow is True
+
+
+def test_record_fill_open_accumulates_same_symbol():
+    capacity = RiskCapacity()
+    capacity.record_fill('YM', 2, is_closing=False)
+    capacity.record_fill('YM', 3, is_closing=False)
+    assert capacity.current_exposure('YM') == 5

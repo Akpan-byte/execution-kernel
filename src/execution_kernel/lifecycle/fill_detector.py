@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+
 from execution_kernel.types import FillEvent
 
 
@@ -26,9 +27,9 @@ class FillDetector:
         """Record a fill, ignoring duplicates. Maps fill to slot_id if present."""
         if self.is_duplicate(fill_id):
             return
-        
+
         self._seen_fills.add(fill_id)
-        
+
         slot_id = fill_event.tags.get("slot_id")
         if slot_id:
             self._fills_by_slot.setdefault(slot_id, []).append(fill_event)

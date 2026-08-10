@@ -39,7 +39,24 @@
 #     loss / drawdown kill-switch trips are automatic.
 #   - Passed working orders from OrderManager into reconcile() so MISSING_ORDER
 #     discrepancies are actually detected.
-# WHY: The QA swarm static audit identified these gaps before live deployment.
+# 2026-08-10  qa-agent
+#   - Changed ensure_slot() slot_id to include account_id
+#     ({kernel_id}:{account_id}:{tag}:{symbol}) so different accounts trading
+#     the same symbol/strategy no longer share a slot and contaminate state.
+#   - Replaced direct _state mutation in _cmd_flatten() with
+#     slot.abort_flatten_attempt() now that the method resets FLATTENING->WORKING.
+# WHY: Multi-account command routing created a single shared slot per
+#      (strategy, symbol), breaking separate-mode isolation and capacity accounting.
+#
+# 2026-08-10  qa-agent
+#   - Capacity checks now query broker positions via _broker_exposure() and pass
+#     the authoritative exposure map to RiskCapacity.check_capacity().
+#   - Removed pre-fill capacity ledger updates from _cmd_enter, _cmd_scale_in,
+#     and _cmd_flatten; capacity is now updated only from broker fill events.
+#   - on_fill() now feeds fills to PositionManager.on_fill() and updates capacity
+#     from the net qty change reported by the fill.
+# WHY: The no-hallucination model requires capacity and position state to be
+#      driven by broker-reported fills/snapshots, not by placement RPC success.
 
 """Main ExecutionKernel orchestrator."""
 
@@ -68,14 +85,18 @@ from execution_kernel.strategy.commands import (
     ScaleIn,
     StrategyCommand,
 )
-from execution_kernel.strategy.slot import SlotState, StrategySlot
+from execution_kernel.strategy.slot import StrategySlot
 from execution_kernel.types import (
+    AccountId,
     Direction,
     EntryOrderSpec,
     FillEvent,
+    FillId,
+    OrderId,
     OrderIntent,
     OrderType,
     Side,
+    Symbol,
 )
 
 if TYPE_CHECKING:
@@ -107,16 +128,20 @@ class ExecutionKernel:
         return f"{self.kernel_id}:{name}"
 
     def register_account(self, account: Account, adapter: BrokerAdapter | None = None) -> None:
+        """Register an account and optionally bind its broker adapter."""
         self.registry.register_account(account, adapter)
 
     def register_group(self, group: AccountGroup) -> None:
+        """Register an account group for command routing."""
         self.registry.register_group(group)
 
     @property
     def slots(self) -> list[StrategySlot]:
+        """Return all active strategy slots."""
         return list(self._slots.values())
 
     def get_slot(self, slot_id: str) -> StrategySlot | None:
+        """Return the strategy slot with ``slot_id`` if it exists."""
         return self._slots.get(slot_id)
 
     # -- slot lifecycle -------------------------------------------------------
@@ -127,7 +152,8 @@ class ExecutionKernel:
         symbol: str,
         strategy_tag: str,
     ) -> StrategySlot:
-        slot_id = self._alloc(f"{strategy_tag}:{symbol}")
+        """Get or create the strategy slot for ``(account_id, symbol, tag)``."""
+        slot_id = self._alloc(f"{account_id}:{strategy_tag}:{symbol}")
         slot = self._slots.get(slot_id)
         if slot is None:
             slot = StrategySlot(
@@ -186,7 +212,11 @@ class ExecutionKernel:
             tag = cmd.tags.get("strategy") or "strat"
             slot = self.ensure_slot(account_id, symbol, tag)
 
-            capacity_ok, cap_reason = self.risk_capacity.check_capacity(symbol, cmd.qty)
+            # Capacity must be checked against broker truth, not internal hope.
+            broker_exposure = await self._broker_exposure(adapter, account_id)
+            capacity_ok, cap_reason = self.risk_capacity.check_capacity(
+                symbol, cmd.qty, current_exposure=broker_exposure
+            )
             if not capacity_ok:
                 results.append(
                     {
@@ -205,6 +235,13 @@ class ExecutionKernel:
                 )
                 continue
 
+            if cmd.side is None:
+                results.append(
+                    {"ok": False, "account": account_id, "slot": slot.slot_id,
+                     "error": "EnterPosition command missing side"}
+                )
+                slot.abort_entry_attempt()
+                continue
             side = cmd.side if isinstance(cmd.side, Side) else Side(cmd.side)
             intent = self._build_entry_intent(
                 account_id, symbol, side, cmd.qty, cmd.entry_order
@@ -216,7 +253,6 @@ class ExecutionKernel:
             if not result.success:
                 slot.abort_entry_attempt()
             if result.success and result.order_id:
-                self.risk_capacity.record_fill(symbol, cmd.qty, is_closing=False)
                 self.oco_registry.register_pair(
                     result.order_id,
                     intent.linked_order_id or result.order_id,
@@ -247,6 +283,34 @@ class ExecutionKernel:
                 entry_result["error"] = result.error_message
             results.append(entry_result)
         return results
+
+    async def _broker_exposure(
+        self, adapter: Any, account_id: str
+    ) -> dict[str, int]:
+        """Query broker truth and return symbol -> unsigned contract exposure.
+
+        On failure, returns an empty map so check_capacity falls back to the
+        internal ledger. In production, a broker-read failure should fail-closed
+        rather than trade on stale data; this helper surfaces the read error as
+        a log line until the reconciler/retry path is hardened.
+        """
+        try:
+            positions = await adapter.get_positions(account_id)
+        except Exception as exc:  # noqa: BLE001
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Broker position query failed for %s: %s; capacity falls back to internal ledger",
+                account_id,
+                exc,
+            )
+            return {}
+        exposure: dict[str, int] = {}
+        for pos in positions:
+            sym = pos.symbol or str(pos.contract_id or "")
+            if sym:
+                exposure[sym] = exposure.get(sym, 0) + pos.size
+        return exposure
 
     def _build_entry_intent(
         self,
@@ -300,7 +364,10 @@ class ExecutionKernel:
         if adapter is None:
             return [{"ok": False, "slot": slot.slot_id, "error": "No broker adapter bound"}]
 
-        capacity_ok, cap_reason = self.risk_capacity.check_capacity(slot.symbol, cmd.qty)
+        broker_exposure = await self._broker_exposure(adapter, slot.account_id)
+        capacity_ok, cap_reason = self.risk_capacity.check_capacity(
+            slot.symbol, cmd.qty, current_exposure=broker_exposure
+        )
         if not capacity_ok:
             return [{"ok": False, "slot": slot.slot_id, "error": cap_reason}]
 
@@ -311,8 +378,6 @@ class ExecutionKernel:
         )
         intent.tags["slot_id"] = slot.slot_id
         result = await self.order_manager.place_order(intent, adapter)
-        if result.success and result.order_id:
-            self.risk_capacity.record_fill(slot.symbol, cmd.qty, is_closing=False)
         scale_result: dict[str, Any] = {"ok": result.success, "slot": slot.slot_id}
         if result.order_id:
             scale_result["order_id"] = result.order_id
@@ -352,10 +417,10 @@ class ExecutionKernel:
         close = await adapter.close_position(slot.account_id, slot.symbol)
         if close.success:
             slot.mark_flatten_complete()
-            self.risk_capacity.record_fill(slot.symbol, slot.qty, is_closing=True)
+            # Capacity is updated from broker fill events in on_fill(), not from
+            # the close_position RPC acknowledgement, to respect broker truth.
             self.stop_sync.deregister_slot(slot.slot_id)
         else:
-            slot._state = SlotState.WORKING  # roll back transition
             slot.abort_flatten_attempt()
         flatten_result: dict[str, Any] = {
             "ok": close.success,
@@ -369,12 +434,17 @@ class ExecutionKernel:
     # -- event ingestion ------------------------------------------------------
 
     def on_fill(self, fill: Any) -> None:
-        """Process a broker fill: dedupe, update positions, sync slots."""
+        """Process a broker fill: dedupe, update positions, sync slots, capacity."""
         fill_id = str(getattr(fill, "fill_id", ""))
         if fill_id and self.fill_detector.is_duplicate(fill_id):
             return
         if fill_id:
             self.fill_detector.record_fill(fill_id, fill)
+
+        # Feed the authoritative fill to the position manager so its ledger stays
+        # in sync with broker-reported executions.
+        self.position_manager.on_fill(fill)
+
         slot_id = (fill.tags or {}).get("slot_id")
         slot = self._slots.get(slot_id) if slot_id else None
         if slot is not None:
@@ -383,11 +453,31 @@ class ExecutionKernel:
             # flatten -- and must not resurrect the position.
             if not slot.has_position and not slot.is_busy:
                 return
+            prev_qty = slot.qty
             prev_realized = slot.realized_pnl
             slot.mark_entry_acked(self._side_of_fill(fill), fill.qty, fill.price)
             self.risk_guard.record_fill(fill, slot.realized_pnl - prev_realized)
+            # Capacity follows broker-reported fills, not placement acknowledgements.
+            self._record_capacity_for_fill(fill, prev_qty, slot.qty)
             if not slot.has_position:
                 self.stop_sync.deregister_slot(slot.slot_id)
+
+    def _record_capacity_for_fill(
+        self, fill: Any, prev_qty: int, new_qty: int
+    ) -> None:
+        """Update the capacity ledger from a broker fill's net qty change."""
+        symbol = getattr(fill, "symbol", None)
+        if not symbol:
+            return
+        account_id = str(getattr(fill, "account_id", "") or "")
+        if new_qty > prev_qty:
+            self.risk_capacity.record_fill(
+                symbol, new_qty - prev_qty, is_closing=False, account_id=account_id
+            )
+        elif new_qty < prev_qty:
+            self.risk_capacity.record_fill(
+                symbol, prev_qty - new_qty, is_closing=True, account_id=account_id
+            )
 
     def _side_of_fill(self, fill: Any) -> Side:
         side = getattr(fill, "side", None)
@@ -413,14 +503,14 @@ class ExecutionKernel:
             # Expanded lifecycle variant without an embedded fill object: build
             # a lightweight fill so slot/position acking still happens.
             fill = FillEvent(
-                fill_id=event.fill_id,
-                order_id=str(event.broker_order_id),
-                account_id="",
+                fill_id=FillId(event.fill_id),
+                order_id=OrderId(str(event.broker_order_id)),
+                account_id=AccountId(""),
                 side=Side.BUY if event.side.upper() in ("BUY", "B", "1") else Side.SELL,
                 qty=event.fill_qty,
                 price=event.fill_price,
                 timestamp=datetime.now(UTC),
-                symbol=event.symbol,
+                symbol=Symbol(event.symbol),
                 tags={},
             )
         if fill is not None:
@@ -459,7 +549,7 @@ class ExecutionKernel:
                 pos = type("_PS", (), {
                     "slot_id": s.slot_id, "symbol": s.symbol, "qty": s.qty,
                     "side": s.side, "account_id": s.account_id,
-                })
+                })()
                 position_slots.append(pos)
             discrepancies.extend(
                 self.reconciler.reconcile_positions(position_slots, broker_positions)

@@ -15,6 +15,11 @@
 #     /config/projects/trading/live-bots/v5/market_feed.py.
 #   - Mapped SDK market-data payloads to execution_kernel.types Quote/Bar
 #     and emitted QuoteEvent/BarEvent kernel events through on_event().
+# 2026-08-10  qa-agent
+#   - Declared optional SDK type aliases with ``typing.TypeAlias`` so mypy no
+#     longer reports "Cannot assign to a type" when the SDK is not installed.
+#   - Restructured quote payload ``data`` extraction to satisfy mypy's narrow
+#     dict-type check.
 # WHY: Provides a broker-agnostic market-data adapter for the execution kernel
 #      while isolating ProjectX SDK quirks in one module.
 
@@ -28,7 +33,11 @@ import logging
 import math
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeAlias
+
+from execution_kernel.events import BrokerEvent, QuoteEvent
+from execution_kernel.interfaces import MarketDataAdapter, SubscribeResult
+from execution_kernel.types import Bar, ContractId, Quote, Symbol
 
 # SDK-facing imports are optional so the kernel can be tested without the
 # proprietary ProjectX SDK installed.  ``_project_x_py`` is exported for tests
@@ -43,22 +52,11 @@ try:
 except ImportError:  # pragma: no cover - defensive for minimal environments
     pl = None  # type: ignore[assignment]
 
-if _project_x_py is not None:
-    try:
-        from project_x_py.client.market_data import MarketDataMixin
-    except ImportError:  # pragma: no cover
-        MarketDataMixin = Any  # type: ignore[misc, assignment]
-    try:
-        from project_x_py.realtime import ProjectXRealtimeClient
-    except ImportError:  # pragma: no cover
-        ProjectXRealtimeClient = Any  # type: ignore[misc, assignment]
-else:  # pragma: no cover
-    MarketDataMixin = Any  # type: ignore[misc, assignment]
-    ProjectXRealtimeClient = Any  # type: ignore[misc, assignment]
-
-from execution_kernel.events import BarEvent, BrokerEvent, QuoteEvent
-from execution_kernel.interfaces import MarketDataAdapter, SubscribeResult
-from execution_kernel.types import Bar, ContractId, Quote, Symbol
+# Annotation-only aliases for the optional ProjectX SDK clients.  Using ``Any``
+# lets the module type-check and run whether or not the SDK is installed; the
+# real SDK objects are still accepted at runtime.
+MarketDataMixin: TypeAlias = Any  # noqa: UP040
+ProjectXRealtimeClient: TypeAlias = Any  # noqa: UP040
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +111,9 @@ def _normalize_quote_payload(payload: dict[str, Any]) -> Quote:
         raise TypeError(f"Quote payload must be a dict, got {type(payload).__name__}")
 
     outer = payload
-    data = outer.get("data") if isinstance(outer.get("data"), dict) else outer
+    data: dict[str, Any]
+    raw_data = outer.get("data")
+    data = raw_data if isinstance(raw_data, dict) else outer
 
     contract_id = (
         _first_present(outer, "contract_id", "contractId", "symbol", "symbolId")
@@ -194,11 +194,10 @@ def _normalize_bar_columns(df: Any) -> Any:
         df = df.with_columns(
             pl.col("timestamp").str.to_datetime(time_zone="UTC"),
         )
-    elif ts_dtype == pl.Datetime:
-        if getattr(ts_dtype, "time_zone", None) is None:
-            df = df.with_columns(
-                pl.col("timestamp").dt.replace_time_zone("UTC"),
-            )
+    elif ts_dtype == pl.Datetime and getattr(ts_dtype, "time_zone", None) is None:
+        df = df.with_columns(
+            pl.col("timestamp").dt.replace_time_zone("UTC"),
+        )
 
     return df.sort("timestamp")
 
@@ -294,7 +293,7 @@ class ProjectXFeedAdapter(MarketDataAdapter):
                     self._realtime_client.connect(),
                     timeout=self._reconnect_timeout_seconds,
                 )
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 raise TimeoutError("Timed out connecting to ProjectX realtime feed") from exc
             except Exception as exc:
                 raise RuntimeError("Failed to connect to ProjectX realtime feed") from exc
@@ -375,7 +374,7 @@ class ProjectXFeedAdapter(MarketDataAdapter):
                 self._client.get_bars(symbol, days=days, interval=interval, unit=unit),
                 timeout=30.0,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             self._logger.error("get_bars timed out for %r", symbol)
             raise RuntimeError(f"get_bars timed out for {symbol!r}") from exc
         except Exception as exc:
@@ -418,7 +417,7 @@ class ProjectXFeedAdapter(MarketDataAdapter):
             payload.get("contract_id") if isinstance(payload, dict) else None
         )
         self._logger.debug("RAW quote_update received: contract_id=%s", contract_id_preview)
-        
+
         async def _process() -> None:
             try:
                 quote = _normalize_quote_payload(payload)
@@ -488,7 +487,7 @@ class ProjectXFeedAdapter(MarketDataAdapter):
                     self._realtime_client.add_callback("quote_update", self._on_quote_update),
                     timeout=timeout,
                 )
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 self._logger.error("Timed out registering quote callback: %s", exc)
                 return SubscribeResult(
                     success=False,
@@ -506,12 +505,15 @@ class ProjectXFeedAdapter(MarketDataAdapter):
             self._logger.debug("Already subscribed to quotes for %s", contract_id)
             return SubscribeResult(success=True, subscription_id=contract_id)
 
+        realtime_client = self._realtime_client
+        assert realtime_client is not None
+
         async def _subscribe_once() -> bool:
-            return await self._realtime_client.subscribe_market_data([contract_id])
+            return await realtime_client.subscribe_market_data([contract_id])  # type: ignore[no-any-return]
 
         try:
             result = await asyncio.wait_for(_subscribe_once(), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._logger.error("Timed out subscribing to quotes for %s", contract_id)
             return SubscribeResult(
                 success=False,
@@ -538,7 +540,7 @@ class ProjectXFeedAdapter(MarketDataAdapter):
                     self._realtime_client.connect(),
                     timeout=timeout,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return SubscribeResult(
                     success=False,
                     error_message=f"Reconnection timed out while subscribing to {contract_id}",
@@ -551,7 +553,7 @@ class ProjectXFeedAdapter(MarketDataAdapter):
 
             try:
                 result = await asyncio.wait_for(_subscribe_once(), timeout=timeout)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return SubscribeResult(
                     success=False,
                     error_message=f"Timed out resubscribing to quotes for {contract_id}",

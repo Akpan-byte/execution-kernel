@@ -3,6 +3,13 @@
 #   - Added control-plane tests: encrypted credential round-trip + rotation,
 #     wiring hook/unhook/enable, account CRUD through the facade, kill switch,
 #     monitor snapshot, and FastAPI endpoint coverage via TestClient.
+# 2026-08-10  kilo
+#   - Added coverage for account-level fields (credentials_ref, max_contracts,
+#     daily_loss_limit), credential cleanup on account deletion, rotate/delete
+#     credential endpoints, and missing 404 paths.
+#   - Added security-focused tests: store/key file permissions are 0o600,
+#     insecure key-file permissions raise PermissionError, rotate endpoint uses
+#     request body (not query params), and account deletion purges credentials.
 # WHY: Phase 10 — the dashboard surface must be covered before operators rely
 #      on it.
 
@@ -14,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
@@ -61,11 +69,11 @@ class TestCredentialStore:
         assert store.get_plaintext("acct-1", "api_key") == "secret-abc-123"
 
     def test_masked_view_never_leaks_full_secret(self, store: CredentialStore) -> None:
-        """Masked output must not contain the plaintext secret."""
+        """Masked output must not contain the plaintext secret or any characters."""
         store.set_credential("acct-1", "api_key", "super-secret-xyz")
         masked = store.get_masked("acct-1", "api_key")
         assert "super-secret-xyz" not in masked
-        assert masked.startswith("s") and masked.endswith("z")
+        assert masked == "***16 chars***"
 
     def test_rotate_keeps_created_at(self, store: CredentialStore) -> None:
         """Rotation updates the value but preserves the original creation time."""
@@ -94,6 +102,23 @@ class TestCredentialStore:
         )
         assert reloaded.get_plaintext("acct-1", "key") == "persisted"
 
+    def test_store_files_are_owner_only(self, store: CredentialStore, tmp_path: Path) -> None:
+        """Encrypted store and Fernet key files are created with 0o600 permissions."""
+        store.set_credential("acct-1", "key", "value")
+        key_mode = (tmp_path / "c.key").stat().st_mode & 0o777
+        store_mode = (tmp_path / "c.json").stat().st_mode & 0o777
+        assert key_mode == 0o600, f"key file mode was {oct(key_mode)}"
+        assert store_mode == 0o600, f"store file mode was {oct(store_mode)}"
+
+    def test_insecure_key_file_permissions_raise(self, tmp_path: Path) -> None:
+        """Loading a Fernet key file that is readable by others is rejected."""
+        key_path = tmp_path / "c.key"
+        store_path = tmp_path / "c.json"
+        key_path.write_text(Fernet.generate_key().decode("ascii"))
+        key_path.chmod(0o644)
+        with pytest.raises(PermissionError):
+            CredentialStore(key_path=key_path, store_path=store_path)
+
 
 # -- facade -------------------------------------------------------------------
 
@@ -103,12 +128,33 @@ class TestControlPlane:
 
     def test_account_crud(self, plane: Any) -> None:
         """Accounts can be created, listed, and removed via the facade."""
-        assert plane.create_account("acct-1", "Demo", "projectx")["ok"]
+        assert plane.create_account(
+            "acct-1", "Demo", "projectx", "cred-ref", 10, 500.0
+        )["ok"]
         assert not plane.create_account("acct-1")["ok"]  # dup rejected
         accounts = plane.list_accounts()
         assert accounts[0]["account_id"] == "acct-1"
+        assert accounts[0]["credentials_ref"] == "cred-ref"
+        assert accounts[0]["max_contracts"] == 10
+        assert accounts[0]["daily_loss_limit"] == 500.0
         assert plane.delete_account("acct-1")["ok"]
         assert plane.list_accounts() == []
+
+    def test_delete_account_drops_credentials(self, plane: Any) -> None:
+        """Deleting an account purges its encrypted credentials."""
+        plane.create_account("acct-1")
+        plane.set_credential("acct-1", "api_key", "secret")
+        assert plane.list_credentials("acct-1")
+        assert plane.delete_account("acct-1")["ok"]
+        assert plane.list_credentials("acct-1") == []
+
+    def test_account_delete_removes_credentials(self, plane: Any) -> None:
+        """Deleting an account purges its stored credentials."""
+        plane.create_account("acct-1")
+        plane.set_credential("acct-1", "api_key", "secret")
+        assert len(plane.list_credentials("acct-1")) == 1
+        plane.delete_account("acct-1")
+        assert plane.list_credentials("acct-1") == []
 
     def test_kill_switch_blocks_entries(self, plane: Any, kernel: ExecutionKernel) -> None:
         """The kill switch blocks pre-order checks until reset."""
@@ -159,12 +205,28 @@ class TestApi:
 
     def test_account_lifecycle(self) -> None:
         """Account creation, duplication, and listing work over HTTP."""
-        post = self.client.post("/accounts", json={"account_id": "acct-1", "name": "Demo"})
+        post = self.client.post(
+            "/accounts",
+            json={
+                "account_id": "acct-1",
+                "name": "Demo",
+                "broker": "projectx",
+                "credentials_ref": "ref-1",
+                "max_contracts": 5,
+                "daily_loss_limit": 250.0,
+            },
+        )
         assert post.status_code == 200 and post.json()["ok"]
         get = self.client.get("/accounts")
-        assert get.json()[0]["account_id"] == "acct-1"
+        account = get.json()[0]
+        assert account["account_id"] == "acct-1"
+        assert account["broker"] == "projectx"
+        assert account["credentials_ref"] == "ref-1"
+        assert account["max_contracts"] == 5
+        assert account["daily_loss_limit"] == 250.0
         dup = self.client.post("/accounts", json={"account_id": "acct-1"})
         assert dup.status_code == 409
+        assert self.client.delete("/accounts/missing").status_code == 404
 
     def test_kill_switch_endpoints(self) -> None:
         """Kill switch activate/reset round-trips over HTTP."""
@@ -179,6 +241,45 @@ class TestApi:
         assert r.status_code == 200 and r.json()["ok"]
         listed = self.client.get("/credentials/acct-1").json()
         assert "s3cr3t" not in listed[0]["masked"]
+
+    def test_credential_rotate_and_delete_endpoints(self) -> None:
+        """Credentials can be rotated and deleted over HTTP."""
+        self.client.post(
+            "/credentials", json={"account_id": "acct-1", "name": "api_key", "secret": "v1"}
+        )
+        rotate = self.client.put(
+            "/credentials/acct-1/api_key", json={"secret": "v2"}
+        )
+        assert rotate.status_code == 200 and rotate.json()["ok"]
+        listed = self.client.get("/credentials/acct-1").json()
+        assert "v1" not in listed[0]["masked"] and "v2" not in listed[0]["masked"]
+        delete = self.client.delete("/credentials/acct-1/api_key")
+        assert delete.status_code == 200 and delete.json()["ok"]
+        assert self.client.get("/credentials/acct-1").json() == []
+        assert self.client.delete("/credentials/acct-1/api_key").status_code == 404
+
+    def test_credential_rotate_uses_body_not_query(self) -> None:
+        """Rotation must accept the new secret in the request body, not the URL."""
+        self.client.post(
+            "/credentials", json={"account_id": "acct-1", "name": "api_key", "secret": "v1"}
+        )
+        rotate = self.client.put(
+            "/credentials/acct-1/api_key", json={"secret": "v2"}
+        )
+        assert rotate.status_code == 200 and rotate.json()["ok"]
+        listed = self.client.get("/credentials/acct-1").json()
+        assert "v1" not in listed[0]["masked"] and "v2" not in listed[0]["masked"]
+
+    def test_credential_delete_endpoint(self) -> None:
+        """Credentials can be deleted through the REST surface."""
+        self.client.post(
+            "/credentials", json={"account_id": "acct-1", "name": "api_key", "secret": "s3cr3t"}
+        )
+        deleted = self.client.delete("/credentials/acct-1/api_key")
+        assert deleted.status_code == 200 and deleted.json()["ok"]
+        assert self.client.get("/credentials/acct-1").json() == []
+        missing = self.client.delete("/credentials/acct-1/api_key")
+        assert missing.status_code == 404
 
     def test_wiring_endpoints(self) -> None:
         """Wiring hook/enable/disable/unhook round-trips over HTTP."""

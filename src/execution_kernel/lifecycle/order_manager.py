@@ -6,8 +6,20 @@
 #   - On successful placement a WorkingOrder is created and stored.
 #   - On cancel/fill/reject/status updates the working-order book is updated.
 #   - Added working_orders_for(account_id) for reconciler integration.
-# WHY: Reconciler needs the kernel's view of working orders to detect
-#      MISSING_ORDER discrepancies; previously the dict was never populated.
+# 2026-08-10  qa-agent
+#   - Hardened place_order to require a truthy order_id before writing state.
+#   - Added explicit type casts for WorkingOrder construction (mypy strict).
+#   - Updated local WorkingOrder on successful modify_order.
+#   - Treated OrderFilled with remaining_qty > 0 as PARTIAL instead of terminal.
+#   - Cleared OCO registry entries when orders reach terminal/cancelled state.
+# WHY: Prevents None-keyed working orders, stale prices after modify, and
+#      premature removal of partially-filled orders during partial-fill events.
+# 2026-08-10  qa-agent
+#   - cancel_order no longer removes the working order from _working_orders on
+#     RPC success; the book is updated only when an OrderCancelled broker event
+#     arrives via on_broker_event().
+# WHY: Broker-authoritative state means the order is not terminal until the
+#      broker says so; a successful cancel RPC can still fail or race with a fill.
 
 """Order lifecycle manager."""
 
@@ -25,6 +37,7 @@ from execution_kernel.events import (
 )
 from execution_kernel.lifecycle.oco_registry import OCORegistry
 from execution_kernel.types import (
+    AccountId,
     CancelResult,
     ModifyResult,
     OrderIntent,
@@ -33,6 +46,8 @@ from execution_kernel.types import (
     OrderStatus,
     OrderType,
     OrderUpdate,
+    SlotId,
+    Symbol,
     WorkingOrder,
 )
 
@@ -68,17 +83,18 @@ class OrderManager:
     @staticmethod
     def _working_order_from_intent(intent: OrderIntent, order_id: str) -> WorkingOrder:
         """Build a WorkingOrder from a placed intent."""
+        slot_id = intent.tags.get("slot_id") if intent.tags else None
         return WorkingOrder(
             order_id=order_id,
-            account_id=intent.account_id,
+            account_id=AccountId(str(intent.account_id)),
             status=OrderStatus.OPEN,
             order_type=OrderManager._resolve_order_type(intent.order_type),
             side=OrderManager._resolve_side(intent.side),
             qty=intent.qty or 0,
-            symbol=intent.symbol,
+            symbol=Symbol(str(intent.symbol)) if intent.symbol is not None else None,
             limit_price=intent.limit_price,
             stop_price=intent.stop_price,
-            slot_id=intent.tags.get("slot_id") if intent.tags else None,
+            slot_id=SlotId(str(slot_id)) if slot_id is not None else None,
             custom_tag=intent.custom_tag,
         )
 
@@ -88,16 +104,17 @@ class OrderManager:
         if intent_hash in self._placed_intents:
             return OrderResult(success=True, order_id=None, error_message="Idempotent skip")
 
-        result = await broker.place_order(intent)
+        result: OrderResult = await broker.place_order(intent)
 
         if result.success and result.order_id:
+            order_id = result.order_id
             self._placed_intents.add(intent_hash)
-            self._working_orders[str(result.order_id)] = self._working_order_from_intent(
-                intent, result.order_id
+            self._working_orders[str(order_id)] = self._working_order_from_intent(
+                intent, order_id
             )
             if intent.linked_order_id:
                 self.oco_registry.register_pair(
-                    result.order_id,
+                    order_id,
                     intent.linked_order_id,
                     symbol=str(intent.symbol),
                     account_id=str(intent.account_id),
@@ -106,15 +123,46 @@ class OrderManager:
         return result
 
     async def cancel_order(self, order_id: str, broker: Any) -> CancelResult:
-        """Cancel an order via broker."""
-        result = await broker.cancel_order(order_id)
-        if result.success:
-            self._working_orders.pop(order_id, None)
+        """Cancel an order via broker.
+
+        The local working-order book is only updated when the broker emits an
+        OrderCancelled event (on_broker_event), not when the cancel RPC returns
+        success, so the kernel never hallucinates a terminal state ahead of truth.
+        """
+        result: CancelResult = await broker.cancel_order(order_id)
         return result
 
     async def modify_order(self, order_id: str, update: OrderUpdate, broker: Any) -> ModifyResult:
-        """Modify an order via broker."""
-        return await broker.modify_order(order_id, update)
+        """Modify an order via broker and refresh local state on success."""
+        result: ModifyResult = await broker.modify_order(order_id, update)
+        if result.success and result.order_id:
+            existing = self._working_orders.get(str(result.order_id))
+            if existing is not None:
+                updated = WorkingOrder(
+                    order_id=existing.order_id,
+                    account_id=existing.account_id,
+                    status=existing.status,
+                    order_type=existing.order_type,
+                    side=existing.side,
+                    qty=update.qty if update.qty is not None else existing.qty,
+                    filled_qty=existing.filled_qty,
+                    symbol=existing.symbol,
+                    limit_price=(
+                        update.limit_price
+                        if update.limit_price is not None
+                        else existing.limit_price
+                    ),
+                    stop_price=(
+                        update.stop_price
+                        if update.stop_price is not None
+                        else existing.stop_price
+                    ),
+                    filled_price=existing.filled_price,
+                    slot_id=existing.slot_id,
+                    custom_tag=existing.custom_tag,
+                )
+                self._working_orders[str(result.order_id)] = updated
+        return result
 
     def _status_from_string(self, status: str) -> OrderStatus | None:
         """Best-effort parse of a broker status string into OrderStatus."""
@@ -128,10 +176,49 @@ class OrderManager:
             return None
 
     def on_broker_event(self, event: BrokerEvent) -> None:
-        """Update internal order state from broker events."""
-        if isinstance(event, (OrderFilled, OrderCancelled, OrderReject)):
-            self._working_orders.pop(str(event.broker_order_id), None)
-        elif isinstance(event, OrderStatusUpdated):
+        """Update internal order state from broker events.
+
+        Partial fills are kept in the working book until the broker reports no
+        remaining quantity, matching the broker-authoritative model.
+        """
+        if isinstance(event, OrderFilled):
+            order_id = str(event.broker_order_id)
+            order = self._working_orders.get(order_id)
+            if order is None:
+                return
+            # Treat fills with remaining quantity as partial and keep tracking.
+            if event.remaining_qty is not None and event.remaining_qty > 0:
+                new_filled = event.fill_qty if event.fill_qty is not None else order.filled_qty
+                updated = WorkingOrder(
+                    order_id=order.order_id,
+                    account_id=order.account_id,
+                    status=OrderStatus.PARTIAL,
+                    order_type=order.order_type,
+                    side=order.side,
+                    qty=order.qty,
+                    filled_qty=new_filled,
+                    symbol=order.symbol,
+                    limit_price=order.limit_price,
+                    stop_price=order.stop_price,
+                    filled_price=event.fill_price
+                    if event.fill_price is not None
+                    else order.filled_price,
+                    slot_id=order.slot_id,
+                    custom_tag=order.custom_tag,
+                )
+                self._working_orders[order_id] = updated
+            else:
+                self._working_orders.pop(order_id, None)
+                self.oco_registry.remove(order_id)
+            return
+
+        if isinstance(event, (OrderCancelled, OrderReject)):
+            order_id = str(event.broker_order_id)
+            self._working_orders.pop(order_id, None)
+            self.oco_registry.remove(order_id)
+            return
+
+        if isinstance(event, OrderStatusUpdated):
             order_id = str(event.broker_order_id)
             order = self._working_orders.get(order_id)
             if order is None:
@@ -147,14 +234,19 @@ class OrderManager:
                 qty=order.qty,
                 filled_qty=new_filled,
                 symbol=order.symbol,
-                limit_price=order.limit_price,
-                stop_price=order.stop_price,
+                limit_price=event.limit_price
+                if event.limit_price is not None
+                else order.limit_price,
+                stop_price=event.stop_price
+                if event.stop_price is not None
+                else order.stop_price,
                 filled_price=order.filled_price,
                 slot_id=order.slot_id,
                 custom_tag=order.custom_tag,
             )
             if new_status.is_terminal:
                 self._working_orders.pop(order_id, None)
+                self.oco_registry.remove(order_id)
             else:
                 self._working_orders[order_id] = updated
 

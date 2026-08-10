@@ -1,14 +1,14 @@
 """Unit tests for the execution kernel event taxonomy."""
+# ruff: noqa: D103
 
 from __future__ import annotations
 
 import dataclasses
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any
 
 import pytest
 
@@ -252,7 +252,7 @@ def test_strategy_event_serialization() -> None:
 
 def test_event_datetime_and_uuid_serialization() -> None:
     fixed_id = str(uuid.uuid4())
-    fixed_ts = datetime(2026, 8, 9, 17, 42, 33, tzinfo=timezone.utc)
+    fixed_ts = datetime(2026, 8, 9, 17, 42, 33, tzinfo=UTC)
     evt = Event(event_id=fixed_id, occurred_at=fixed_ts)
     data = evt.to_dict()
     assert data["event_id"] == fixed_id

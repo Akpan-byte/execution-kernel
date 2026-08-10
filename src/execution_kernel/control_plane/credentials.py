@@ -3,8 +3,15 @@
 #   - Added CredentialStore: Fernet-encrypted at-rest store for broker API keys.
 #   - Keys are referenced by account_id + name; the kernel never sees plaintext.
 #   - Supports set / get / rotate / list / delete and a masked view for the UI.
+# 2026-08-10  kilo
+#   - Hardened file permissions: Fernet key and encrypted store are created and
+#     enforced as 0o600; insecure key-file permissions raise PermissionError.
+#   - Masked view no longer leaks first/last characters of the secret.
+#   - Added delete_account() to purge all credentials for an account without
+#     decrypting each value.
 # WHY: Phase 10 requires API keys stored encrypted at rest, addressable by
-#      key-id, and rotatable without a kernel restart.
+#      key-id, and rotatable without a kernel restart. Hardening prevents
+#      credential leakage through filesystem permissions, logs, and UI masks.
 
 """Encrypted at-rest credential store (Fernet)."""
 
@@ -12,7 +19,7 @@ from __future__ import annotations
 
 import json
 import os
-import re
+import stat
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +27,10 @@ from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 
 __all__ = ["Credential", "CredentialStore"]
+
+# Credentials are encrypted, but the file should still be readable only by the
+# owner.  0o600 = owner read/write, no group/other access.
+_SAFE_FILE_MODE = 0o600
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,16 +44,28 @@ class Credential:
     updated_at: str
 
 
-_MASK_RE = re.compile(r"^(.)(.*?)(.)$")
-
-
 def _mask(secret: str) -> str:
-    """Return a UI-safe masked form: first and last char + 'x' fill."""
+    """Return a UI-safe masked form that leaks no characters."""
     if not secret:
         return ""
-    if len(secret) <= 2:
-        return "*" * len(secret)
-    return f"{secret[0]}{'*' * max(1, len(secret) - 2)}{secret[-1]}"
+    return "***" if len(secret) <= 2 else f"***{len(secret)} chars***"
+
+
+def _check_key_permissions(path: Path) -> None:
+    """Raise if the Fernet key file is readable or writable by anyone but owner."""
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        raise PermissionError(
+            f"Insecure permissions on credential key file {path}: {oct(mode)}; "
+            "expected 0o600. Remove group/other read/write access or rotate the key."
+        )
+
+
+def _chmod_if_needed(path: Path, mode: int = _SAFE_FILE_MODE) -> None:
+    """Restrict file permissions to ``mode`` if they are looser."""
+    current = stat.S_IMODE(path.stat().st_mode)
+    if current != mode:
+        os.chmod(path, mode)
 
 
 class CredentialStore:
@@ -59,11 +82,12 @@ class CredentialStore:
 
     def _load_or_create_key(self) -> Fernet:
         if self._key_path.exists():
+            _check_key_permissions(self._key_path)
             return Fernet(self._key_path.read_text(encoding="utf-8").strip())
         key = Fernet.generate_key()
         self._key_path.parent.mkdir(parents=True, exist_ok=True)
         self._key_path.write_text(key.decode("ascii"), encoding="utf-8")
-        os.chmod(self._key_path, 0o600)
+        os.chmod(self._key_path, _SAFE_FILE_MODE)
         return Fernet(key)
 
     # -- persistence ----------------------------------------------------------
@@ -71,6 +95,7 @@ class CredentialStore:
     def _load(self) -> None:
         if not self._store_path.exists():
             return
+        _chmod_if_needed(self._store_path)
         try:
             payload = json.loads(self._store_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -100,7 +125,9 @@ class CredentialStore:
         self._store_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._store_path.with_suffix(self._store_path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        os.chmod(tmp, _SAFE_FILE_MODE)
         os.replace(tmp, self._store_path)
+        _chmod_if_needed(self._store_path)
 
     # -- public API -----------------------------------------------------------
 
@@ -137,7 +164,7 @@ class CredentialStore:
             raise KeyError("decryption failed: store key mismatch") from exc
 
     def get_masked(self, account_id: str, name: str) -> str:
-        """Return a masked view of a secret without decrypting the whole value."""
+        """Return a masked view of a secret (decrypts the value in memory)."""
         return _mask(self.get_plaintext(account_id, name))
 
     def list(self, account_id: str) -> list[dict[str, str]]:
@@ -161,3 +188,9 @@ class CredentialStore:
             raise KeyError(f"credential not found: {account_id}/{name}")
         del self._entries[account_id][name]
         self._persist()
+
+    def delete_account(self, account_id: str) -> None:
+        """Remove every credential stored for an account."""
+        if account_id in self._entries:
+            del self._entries[account_id]
+            self._persist()

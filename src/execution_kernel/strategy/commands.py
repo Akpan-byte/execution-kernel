@@ -1,6 +1,13 @@
 # CHANGE_SUMMARY
 # 2026-08-09  kilo
 #   - Created execution_kernel.strategy.commands stub.
+# 2026-08-10  qa-agent
+#   - Widened EnterPosition.account to accept plain account-id strings and
+#     EnterPosition.symbol to accept strings in addition to NewType symbols.
+# 2026-08-10  qa-agent (stop/target hardening)
+#   - Typed EnterPosition.side as Side | None instead of Side = None with an
+#     ignore comment, removing a mypy warning and making the optional side
+#     contract explicit.
 # WHY: Strategy commands are the immutable instructions strategies emit.
 
 """Strategy command dataclasses."""
@@ -33,14 +40,14 @@ class StrategyCommand:
 class EnterPosition(StrategyCommand):
     """Command to enter a new position."""
 
-    account: "Account | AccountGroup | None" = None
-    symbol: "Symbol" = ""
-    side: "Side" = None  # type: ignore[assignment]
+    account: Account | AccountGroup | str | None = None
+    symbol: Symbol | str = ""
+    side: Side | None = None
     qty: int = 0
-    entry_order: "EntryOrderSpec | None" = None
-    stop_plan: "StopPlan | None" = None
-    target_plan: "TargetPlan | None" = None
-    reentry_plan: "ReentryPlan | None" = None
+    entry_order: EntryOrderSpec | None = None
+    stop_plan: StopPlan | None = None
+    target_plan: TargetPlan | None = None
+    reentry_plan: ReentryPlan | None = None
     tags: dict[str, str] = field(default_factory=dict)
 
 
@@ -49,8 +56,8 @@ class ModifyStops(StrategyCommand):
     """Command to modify stop/target plans for a slot."""
 
     slot_id: str = ""
-    stop_plan: "StopPlan | None" = None
-    target_plan: "TargetPlan | None" = None
+    stop_plan: StopPlan | None = None
+    target_plan: TargetPlan | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +73,7 @@ class ScaleIn(StrategyCommand):
 
     slot_id: str = ""
     qty: int = 0
-    entry_order: "EntryOrderSpec | None" = None
+    entry_order: EntryOrderSpec | None = None
 
 
 __all__ = [

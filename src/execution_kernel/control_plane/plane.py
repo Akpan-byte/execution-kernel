@@ -3,6 +3,12 @@
 #   - Added ControlPlane: the operator-facing facade over ExecutionKernel that
 #     backs the FastAPI dashboard. Owns the CredentialStore + WiringRegistry
 #     and exposes account CRUD, kill switch, slot state, and monitor snapshots.
+# 2026-08-10  kilo
+#   - Added credentials_ref, max_contracts, and daily_loss_limit to account
+#     creation/listing to match dashboard account spec.
+#   - Fixed create_account AccountId typing and made delete_account purge the
+#     account's credentials via CredentialStore.delete_account() so stale secrets
+#     don't linger (no per-credential decryption required).
 # WHY: Phase 10 — the dashboard must read/write kernel state through one
 #      narrow API instead of reaching into kernel internals.
 
@@ -17,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from execution_kernel.account.account import Account
 from execution_kernel.control_plane.credentials import CredentialStore
 from execution_kernel.control_plane.wiring import WiringRegistry
+from execution_kernel.types import AccountId
 
 if TYPE_CHECKING:
     from execution_kernel.kernel import ExecutionKernel
@@ -32,12 +39,27 @@ class ControlPlane:
 
     # -- accounts -------------------------------------------------------------
 
-    def create_account(self, account_id: str, name: str = "", broker: str = "") -> dict[str, Any]:
+    def create_account(
+        self,
+        account_id: str,
+        name: str = "",
+        broker: str = "",
+        credentials_ref: str = "",
+        max_contracts: int = 0,
+        daily_loss_limit: float = 0.0,
+    ) -> dict[str, Any]:
         """Register a new account (broker adapter binding is added separately)."""
         if account_id in self.kernel.registry.account_ids():
             return {"ok": False, "error": f"account already exists: {account_id}"}
         self.kernel.registry.register_account(
-            Account(account_id=account_id, name=name, broker=broker)
+            Account(
+                account_id=AccountId(account_id),
+                name=name,
+                broker=broker,
+                credentials_ref=credentials_ref,
+                max_contracts=max_contracts,
+                daily_loss_limit=daily_loss_limit,
+            )
         )
         return {"ok": True, "account": account_id}
 
@@ -46,6 +68,8 @@ class ControlPlane:
         if account_id not in self.kernel.registry.account_ids():
             return {"ok": False, "error": f"unknown account: {account_id}"}
         self.kernel.registry.unregister_account(account_id)
+        # Drop any credentials tied to this account so stale secrets don't linger.
+        self.credentials.delete_account(account_id)
         return {"ok": True, "account": account_id}
 
     def bind_broker(self, account_id: str, adapter: object) -> dict[str, Any]:
@@ -65,6 +89,9 @@ class ControlPlane:
                     "account_id": account_id,
                     "name": account.name if account else "",
                     "broker": account.broker if account else "",
+                    "credentials_ref": account.credentials_ref if account else "",
+                    "max_contracts": account.max_contracts if account else 0,
+                    "daily_loss_limit": account.daily_loss_limit if account else 0.0,
                     "adapter": self.kernel.registry.get_adapter(account_id) is not None,
                 }
             )

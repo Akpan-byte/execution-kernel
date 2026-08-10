@@ -48,6 +48,46 @@ untracked and NOT yet committed. If another agent continues, commit the
   — 21 tests covering slot state machine, registry routing, command loop,
   idempotency, kill switch, capacity, stop stepping, flatten, reconcile.
 
+## Status as of 2026-08-09T23:40 UTC (OpenCode agent)
+
+**FULL TEST SUITE: 419 passed, 0 failing.** Burn-in scaffolding is complete
+and validated: `scripts/run_live.py` trades a synthetic ORB sequence against
+the paper broker, serves the dashboard in-process (`/health`, `/monitor`,
+`/killswitch` round-trip verified), and swaps to a live `ProjectXAdapter` via
+`TradingSuite.create` when not in `--dry-run`.
+
+### Completed since 23:16 pickup
+
+- **Burn-in entrypoint** — `scripts/run_live.py`:
+  - `--dry-run` (paper, deterministic `_synthetic_or_bars` parity sequence) vs
+    live (ProjectX via `TradingSuite.create`, env `EK_FEED` market feed); both
+    share the same kernel/risk/reconcile/dashboard wiring.
+  - `EK_*` env config: symbol, strategy (`orb_v5`/`nitro_crt`), account,
+    max_size, max_entries, max_daily_loss, max_drawdown, reconcile interval,
+    API host/port, data dir. ProjectX creds come from `PROJECT_X_*` env.
+  - Risk caps wired at startup (`RiskCapacity` per-symbol + global =
+    `EK_MAX_SIZE`), startup + periodic reconcile, in-process uvicorn dashboard
+    (bind `EK_API_HOST:EK_API_PORT`, `--no-dashboard` to disable), SIGINT/
+    SIGTERM → graceful drain via `stop_event`.
+- **Two real bugs fixed during dry-run validation**:
+  1. `PaperBrokerAdapter.set_price()` needs `(bid, ask)` — the dry-run price
+     feeder now calls it with both.
+  2. `orb_v5.py::_flatten` logged the datetime with `%.2f` — fixed to
+     `ts.isoformat()`.
+- **Runbook + docs**: `docs/live_burnin_runbook.md` (burn-in procedure,
+  comparison protocol vs legacy engines, this-VM deployment, dedicated-VM
+  migration path). `docs/knowledge_graph.md` updated: burn-in hosts on **this
+  VM** (not Dublin VPS), runbook + entrypoint added to the component table.
+- **Verified**: health + monitor serve; kill switch activate/reset round-trips
+  through the API; slot reaches `WORKING` qty 1 on the dried sequence; ruff
+  clean on `scripts/run_live.py`.
+
+### Still knowingly open
+- Live `TradingSuite.create` path NOT run end-to-end (needs real ProjectX
+  creds). `EK_FEED` live market-data feed wiring is present but untested live.
+- `ProjectXAdapter`/`RithmicAdapter` stubs remain stubs; `ProjectXAdapter` is
+  the only real transport (0 NotImplementedError, uses `project_x_py`).
+
 ## Status as of 2026-08-09T23:16 UTC (OpenCode agent)
 
 **FULL TEST SUITE: 419 passing, 0 failing.** All remaining open findings from
@@ -119,8 +159,8 @@ https://github.com/Akpan-byte/execution-kernel.
 1. The repo is on GitHub and Pages is live. Pull `main` before any new work.
 2. To keep GitHub in sync, run `bash scripts/sync-to-github.sh` after changes
    (or install the `.githooks/pre-commit` hook with `git config core.hooksPath .githooks`).
-3. Before live trading: deploy the Control Plane API to the Dublin VPS, point
-   the dashboard at the VPS URL, and wire a live `ProjectXFeedAdapter`.
+3. Before live trading: use `scripts/run_live.py` with ProjectX env creds on
+   this VM (see `docs/live_burnin_runbook.md`), then migrate to a dedicated VM.
 4. Update `docs/knowledge_graph.md` for every material `src/` change.
 
 ### Commit status
@@ -158,3 +198,9 @@ https://github.com/Akpan-byte/execution-kernel.
   GitHub Pages deployment, knowledge graph + update protocol, sync script.
   Pushed everything to https://github.com/Akpan-byte/execution-kernel. Final
   suite 419 green. Updated this changelog.
+- 2026-08-09T23:40 UTC (OpenCode): burn-in scaffolding — `scripts/run_live.py`
+  (dry-run vs live ProjectX via TradingSuite.create, EK_* env, risk caps,
+  startup+periodic reconcile, in-process dashboard, graceful drain), fixed
+  `PaperBrokerAdapter.set_price(bid, ask)` and `orb_v5._flatten` `%.2f` bug,
+  wrote `docs/live_burnin_runbook.md`, updated knowledge graph (this-VM
+  burn-in host, not Dublin VPS). Suite stays 419 green. Updated this changelog.

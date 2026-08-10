@@ -7,6 +7,8 @@
 #     so existing Phase 0 tests can import their preferred names.
 # 2026-08-09  coder
 #   - Added QuoteEvent and BarEvent for market-data adapter streaming.
+# 2026-08-10  kilo
+#   - Added docstrings to all __post_init__ magic methods for ruff D105.
 # WHY: A unified, serialisable event model is the foundation of the no-
 #      hallucination design. Supporting both naming styles avoids a breaking
 #      rename while the swarm converges on the final taxonomy.
@@ -23,7 +25,7 @@ import dataclasses
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
 from typing import Any
@@ -91,11 +93,12 @@ class Event:
     payload: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Initialise event identity, timestamp, and type."""
         if not self.event_id:
             object.__setattr__(self, "event_id", str(uuid.uuid4()))
         ts = self.timestamp or self.occurred_at
         if ts is None:
-            ts = datetime.now(timezone.utc)
+            ts = datetime.now(UTC)
         object.__setattr__(self, "timestamp", ts)
         object.__setattr__(self, "occurred_at", ts)
         if not self.event_type:
@@ -120,6 +123,7 @@ class BrokerEvent(Event):
     symbol: str = ""
 
     def __post_init__(self) -> None:
+        """Synchronise broker/broker_name aliases."""
         Event.__post_init__(self)
         if not self.broker_name and self.broker:
             object.__setattr__(self, "broker_name", self.broker)
@@ -248,6 +252,7 @@ class PositionEvent(BrokerEvent):
     snapshot_type: str = "full"
 
     def __post_init__(self) -> None:
+        """Mirror position/snapshot aliases."""
         Event.__post_init__(self)
         if self.position is None and self.snapshot is not None:
             object.__setattr__(self, "position", self.snapshot)
@@ -261,6 +266,7 @@ class PositionSnapshotReceived(PositionEvent):
     """Broker reported a position snapshot (expanded name)."""
 
     def __post_init__(self) -> None:
+        """Set the concrete event type."""
         PositionEvent.__post_init__(self)
         object.__setattr__(self, "event_type", "PositionSnapshotReceived")
 
@@ -275,6 +281,7 @@ class AccountEvent(BrokerEvent):
     snapshot: Any = None
 
     def __post_init__(self) -> None:
+        """Mirror account/snapshot aliases."""
         Event.__post_init__(self)
         if self.account is None and self.snapshot is not None:
             object.__setattr__(self, "account", self.snapshot)
@@ -288,6 +295,7 @@ class AccountSnapshotReceived(AccountEvent):
     """Broker reported an account snapshot (expanded name)."""
 
     def __post_init__(self) -> None:
+        """Set the concrete event type."""
         AccountEvent.__post_init__(self)
         object.__setattr__(self, "event_type", "AccountSnapshotReceived")
 

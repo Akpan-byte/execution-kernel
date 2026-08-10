@@ -5,7 +5,14 @@
 #     kernel slot creation end-to-end, and a real parity test whose
 #     signal backend wraps the legacy topstep_strats nitro_crt engine
 #     so the kernel adapter must reproduce its direction and bracket.
+# 2026-08-10  qa-agent
+#   - Replaced hard-coded /tmp data directory with a unique tempfile path
+#     and removed an unused identity helper/_shift function.
+# 2026-08-10  qa-agent
+#   - Updated slot-id lookup to the new account-scoped format
+#     (kernel_id:account_id:tag:symbol).
 # WHY: Kernel must match the legacy Nitro CRT signal pipeline in paper mode.
+# WHY: Slot IDs now include account_id to prevent cross-account contamination.
 
 """Paper parity: legacy Nitro CRT vs kernel NitroCrtAdapter."""
 
@@ -15,6 +22,7 @@ import asyncio
 import datetime as dt
 import sys
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any
 
 import pytest
@@ -155,9 +163,6 @@ def test_crt_adapter_one_setup_per_session() -> None:
     signals = [(1, 100.50, 99.75, 102.00)]
     backend: SignalCallback = lambda *_args: signals[0] if signals else None  # noqa: E731
 
-    def _shift(ts: dt.datetime) -> dt.datetime:
-        return ts
-
     adapter = NitroCrtAdapter("NQ", signal_backend=backend)
     bars = [
         Bar(
@@ -176,7 +181,7 @@ def test_crt_adapter_one_setup_per_session() -> None:
     assert len(commands) == 1 and isinstance(commands[0], EnterPosition)
     signals.clear()
     for bar in bars[1:]:
-        cmds = asyncio.run(adapter.on_bar(_shift(bar), ctx))
+        cmds = asyncio.run(adapter.on_bar(bar, ctx))
         assert cmds == [], "No second setup within the same session"
     # Next session resets the one-shoot.
     new_day = dt.datetime(2026, 8, 10, 9, 31)
@@ -220,7 +225,7 @@ def test_crt_legacy_direction_matches() -> None:
 
 def test_crt_paper_broker_creates_kernel_slot() -> None:
     """End-to-end: kernel + paper broker + CRT adapter create a managed slot."""
-    cfg = KernelConfig(data_dir=Path("/tmp/ek-crt-fill"))
+    cfg = KernelConfig(data_dir=Path(mkdtemp(prefix="ek-crt-fill-")))
     kernel = ExecutionKernel(config=cfg, kernel_id="crt-parity")
     from execution_kernel.account.account import Account
 
@@ -250,7 +255,7 @@ def test_crt_paper_broker_creates_kernel_slot() -> None:
     finally:
         loop.close()
 
-    slot_id = f"{kernel.kernel_id}:{strat.STRATEGY_TAG}:NQ"
+    slot_id = f"{kernel.kernel_id}:paper:{strat.STRATEGY_TAG}:NQ"
     sealed = kernel.get_slot(slot_id)
     assert sealed is not None, "CRT adapter should have created a kernel slot"
     assert sealed.strategy_tag == strat.STRATEGY_TAG

@@ -1,7 +1,15 @@
-import pytest
-from execution_kernel.lifecycle.reconciler import Reconciler, ReconcileDiscrepancy
 from execution_kernel.lifecycle.position_manager import PositionSlot
-from execution_kernel.types import PositionSnapshot, WorkingOrder, OrderStatus, OrderType, OrderSide, Direction, AccountId, ContractId, OrderId, TimeInForce
+from execution_kernel.lifecycle.reconciler import Reconciler
+from execution_kernel.types import (
+    AccountId,
+    Direction,
+    OrderId,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    PositionSnapshot,
+    WorkingOrder,
+)
 
 # CHANGE_SUMMARY
 # 2026-08-09  agent

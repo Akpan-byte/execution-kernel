@@ -122,6 +122,21 @@ class TestStrategySlot:
         assert slot.qty == 0
         assert slot.realized_pnl == pytest.approx(10.0)
 
+    def test_short_exit_realizes_profit_with_correct_sign(self) -> None:
+        slot = StrategySlot(slot_id="s1")
+        slot.mark_entry_sent()
+        # Short entry: sell 2 @ 100.
+        slot.mark_entry_acked(Side.SELL, 2, 100.0)
+        assert slot.side == Direction.SHORT
+        # Cover 1 @ 95 -> profit of 5.
+        slot.mark_entry_acked(Side.BUY, 1, 95.0)
+        assert slot.qty == 1
+        assert slot.realized_pnl == pytest.approx(5.0)
+        # Cover remaining 1 @ 97 -> profit of 3.
+        slot.mark_entry_acked(Side.BUY, 1, 97.0)
+        assert slot.qty == 0
+        assert slot.realized_pnl == pytest.approx(8.0)
+
     def test_flatten_guard_in_entering_state(self) -> None:
         slot = StrategySlot(slot_id="s1")
         slot.mark_entry_sent()
@@ -178,7 +193,9 @@ class TestExecutionKernel:
             symbol="NQ",
             side=Side.BUY,
             qty=1,
-            entry_order=EntryOrderSpec(order_type=OrderType.MARKET, side=OrderSide.BUY, price=100.0),
+            entry_order=EntryOrderSpec(
+                order_type=OrderType.MARKET, side=OrderSide.BUY, price=100.0
+            ),
             tags={"strategy": "orb"},
         )
         results = asyncio.run(kernel.execute_command(cmd))
@@ -249,7 +266,7 @@ class TestExecutionKernel:
             side=Side.BUY,
             qty=2,
             price=100.0,
-            timestamp=dt.datetime.now(dt.timezone.utc),
+            timestamp=dt.datetime.now(dt.UTC),
             symbol="NQ",
             tags={"slot_id": slot_id},
         )
@@ -271,7 +288,9 @@ class TestExecutionKernel:
             symbol="NQ",
             side=Side.BUY,
             qty=1,
-            entry_order=EntryOrderSpec(order_type=OrderType.MARKET, side=OrderSide.BUY, price=100.0),
+            entry_order=EntryOrderSpec(
+                order_type=OrderType.MARKET, side=OrderSide.BUY, price=100.0
+            ),
             stop_plan=stop_plan,
             tags={"strategy": "orb"},
         )
@@ -288,7 +307,9 @@ class TestExecutionKernel:
         adapter = FakeAdapter()
         kernel.register_account(Account(account_id="a1"), adapter=adapter)
 
-        cmd = EnterPosition(account="a1", symbol="NQ", side=Side.BUY, qty=1, tags={"strategy": "orb"})
+        cmd = EnterPosition(
+            account="a1", symbol="NQ", side=Side.BUY, qty=1, tags={"strategy": "orb"}
+        )
         results = asyncio.run(kernel.execute_command(cmd))
         slot_id = results[0]["slot"]
 
@@ -327,3 +348,44 @@ class TestExecutionKernel:
         dis = asyncio.run(kernel.reconcile())
         types_ = {d.discrepancy_type for d in dis}
         assert "GHOST_POSITION" in types_
+
+    def test_separate_accounts_do_not_share_slots(self) -> None:
+        """Two accounts trading the same symbol/strategy get independent slots."""
+        kernel = make_kernel()
+        adapter1 = FakeAdapter()
+        adapter2 = FakeAdapter()
+        kernel.register_account(Account(account_id="a1"), adapter=adapter1)
+        kernel.register_account(Account(account_id="a2"), adapter=adapter2)
+
+        cmd = EnterPosition(
+            account="a1",
+            symbol="NQ",
+            side=Side.BUY,
+            qty=1,
+            entry_order=EntryOrderSpec(
+                order_type=OrderType.MARKET, side=OrderSide.BUY, price=100.0
+            ),
+            tags={"strategy": "orb"},
+        )
+        r1 = asyncio.run(kernel.execute_command(cmd))
+        cmd2 = EnterPosition(
+            account="a2",
+            symbol="NQ",
+            side=Side.BUY,
+            qty=1,
+            entry_order=EntryOrderSpec(
+                order_type=OrderType.MARKET, side=OrderSide.BUY, price=100.0
+            ),
+            tags={"strategy": "orb"},
+        )
+        r2 = asyncio.run(kernel.execute_command(cmd2))
+
+        assert r1[0]["ok"]
+        assert r2[0]["ok"]
+        assert r1[0]["slot"] != r2[0]["slot"]
+        slot1 = kernel.get_slot(r1[0]["slot"])
+        slot2 = kernel.get_slot(r2[0]["slot"])
+        assert slot1.account_id == "a1"
+        assert slot2.account_id == "a2"
+        assert slot1.state == SlotState.ENTERING
+        assert slot2.state == SlotState.ENTERING

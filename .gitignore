@@ -23,3 +23,7 @@ dist/
 
 # Hypothesis example DB
 .hypothesis/
+
+# Local burn-in / coverage artifacts
+.coverage
+.ek-data/

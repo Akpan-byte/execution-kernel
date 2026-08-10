@@ -92,3 +92,6 @@ ignore = ["D104", "D107"]  # __init__ and __init__ docstring requirements
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]

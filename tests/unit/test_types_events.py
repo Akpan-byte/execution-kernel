@@ -7,12 +7,13 @@
 #      and event taxonomy are correct, immutable, and serializable.
 
 """Unit tests for ``execution_kernel.types`` and ``execution_kernel.events``."""
+# ruff: noqa: D101,D102,D103
 
 from __future__ import annotations
 
 import dataclasses
 import json
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
 from typing import Any
@@ -57,7 +58,6 @@ from execution_kernel.types import (
     WorkingOrder,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -65,7 +65,7 @@ from execution_kernel.types import (
 
 def _ts() -> datetime:
     """Return a deterministic UTC timestamp."""
-    return datetime(2026, 8, 9, 14, 30, 0, tzinfo=timezone.utc)
+    return datetime(2026, 8, 9, 14, 30, 0, tzinfo=UTC)
 
 
 def _freeze_check(instance: Any, field_name: str, new_value: Any) -> None:

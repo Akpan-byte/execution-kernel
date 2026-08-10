@@ -6,9 +6,16 @@
 #     produced, and the run is repeatable across restarts of the same bars.
 #   - These tests regress the two Phase 12 wiring bugs: PaperBroker dropping
 #     the slot tag on fills and the kernel not routing BrokerFillEvent fills.
+# 2026-08-10  qa-agent
+#   - Switched _build() from a hard-coded /tmp path to a unique tempfile
+#     directory so parallel test runs cannot cross-contaminate state.
+# 2026-08-10  qa-agent
+#   - Updated hard-coded slot-id lookups to the new account-scoped format
+#     (kernel_id:account_id:tag:symbol).
 # WHY: A migration is only real when the full loop (feed -> strategy -> kernel
 #      -> broker -> dashboard) executes end-to-end in paper mode.
 #      The discovery of both bugs was reported to the mesh via 'brain log'.
+# WHY: Slot IDs now include account_id to prevent cross-account contamination.
 
 """E2E dry-run: feed -> strategy -> kernel -> broker -> control plane."""
 
@@ -18,6 +25,7 @@ import asyncio
 import datetime as dt
 from contextlib import suppress
 from pathlib import Path
+from tempfile import mkdtemp
 
 import pytest
 
@@ -75,7 +83,7 @@ def _synthetic_bars(n: int = 60, base: float = 20000.0) -> list[Bar]:
 
 def _build() -> tuple[ExecutionKernel, PaperBrokerAdapter, KernelRunner, object, Path]:
     """Construct kernel + paper broker + runner + control plane for the dry run."""
-    data_dir = Path("/tmp/ek-e2e-tests")
+    data_dir = Path(mkdtemp(prefix="ek-e2e-"))
     kernel = ExecutionKernel(
         config=KernelConfig(data_dir=data_dir),
         kernel_id="e2e",
@@ -126,7 +134,7 @@ def test_e2e_fill_reaches_slot_and_monitor_snapshot() -> None:
     finally:
         loop.close()
 
-    slot = kernel.get_slot("e2e:ORB_V5:NQ")
+    slot = kernel.get_slot("e2e:paper:ORB_V5:NQ")
     assert slot is not None
     assert slot.state == SlotState.WORKING
     assert slot.qty == 1
@@ -173,7 +181,7 @@ def test_e2e_rerun_after_restart_same_bars_consistent() -> None:
     finally:
         loop.close()
 
-    first_state = kernel.get_slot("e2e:ORB_V5:NQ")
+    first_state = kernel.get_slot("e2e:paper:ORB_V5:NQ")
     assert first_state is not None
     first_repr = (first_state.state, first_state.qty, round(first_state.avg_entry, 2))
 
@@ -186,7 +194,7 @@ def test_e2e_rerun_after_restart_same_bars_consistent() -> None:
     finally:
         loop2.close()
 
-    second_state = kernel2.get_slot("e2e:ORB_V5:NQ")
+    second_state = kernel2.get_slot("e2e:paper:ORB_V5:NQ")
     assert second_state is not None
     second_repr = (second_state.state, second_state.qty, round(second_state.avg_entry, 2))
     assert first_repr == second_repr

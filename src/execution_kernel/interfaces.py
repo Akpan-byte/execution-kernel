@@ -16,8 +16,11 @@
 #   - Restored BrokerAdapter as a re-export from execution_kernel.broker.adapter.
 #   - broker.adapter sources all its signatures from execution_kernel.types, so
 #     there is no circular import between interfaces.py and broker.adapter.
-# WHY: The canonical type-safe ABC belongs in the broker package while
-#      interfaces.py keeps existing imports working.
+# 2026-08-10  qa-agent
+#   - Kept the ``yield`` placeholder in ``MarketDataAdapter.on_event`` and added
+#     ``# type: ignore[misc]`` so mypy accepts the abstract async generator.
+# WHY: A bare ``yield`` preserves the async-generator return type for subclasses;
+#     ``...`` would make the base method a coroutine and break overrides.
 
 """Abstract adapter interfaces for the execution kernel.
 
@@ -32,8 +35,13 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+# The canonical BrokerAdapter ABC lives in execution_kernel.broker.adapter so
+# it can source all method signatures from execution_kernel.types without a
+# circular import.  interfaces.py re-exports it for backwards compatibility.
+from execution_kernel.broker.adapter import BrokerAdapter
+
 if TYPE_CHECKING:
-    from execution_kernel.events import BrokerEvent, StrategyEvent
+    from execution_kernel.events import BrokerEvent
     from execution_kernel.strategy.commands import StrategyCommand
     from execution_kernel.types import Bar, Quote
 
@@ -45,7 +53,6 @@ from execution_kernel.types import (
     OrderResult,
     OrderUpdate,
 )
-
 
 # ---------------------------------------------------------------------------
 # Interface-specific command / result dataclasses
@@ -64,11 +71,6 @@ class SubscribeResult:
 # ---------------------------------------------------------------------------
 # Adapter ABCs
 # ---------------------------------------------------------------------------
-
-# The canonical BrokerAdapter ABC lives in execution_kernel.broker.adapter so
-# it can source all method signatures from execution_kernel.types without a
-# circular import.  interfaces.py re-exports it for backwards compatibility.
-from execution_kernel.broker.adapter import BrokerAdapter
 
 
 class MarketDataAdapter(ABC):
@@ -92,9 +94,9 @@ class MarketDataAdapter(ABC):
         """Unsubscribe from market data for ``symbol``."""
 
     @abstractmethod
-    async def on_event(self) -> AsyncGenerator["BrokerEvent", None]:
+    async def on_event(self) -> AsyncGenerator[BrokerEvent, None]:
         """Yield market data events."""
-        yield  # pragma: no cover
+        yield  # type: ignore[misc]  # pragma: no cover
 
 
 class StrategyContext(ABC):
@@ -123,21 +125,21 @@ class StrategyAdapter(ABC):
         """Unique strategy tag used for attribution and logging."""
 
     @abstractmethod
-    async def on_bar(self, bar: "Bar", ctx: StrategyContext) -> list["StrategyCommand"]:
+    async def on_bar(self, bar: Bar, ctx: StrategyContext) -> list[StrategyCommand]:
         """React to a bar and emit strategy events."""
 
     @abstractmethod
-    async def on_quote(self, quote: "Quote", ctx: StrategyContext) -> list["StrategyCommand"]:
+    async def on_quote(self, quote: Quote, ctx: StrategyContext) -> list[StrategyCommand]:
         """React to a quote and emit strategy events."""
 
     @abstractmethod
-    async def on_fill(self, fill: Any, ctx: StrategyContext) -> list["StrategyCommand"]:
+    async def on_fill(self, fill: Any, ctx: StrategyContext) -> list[StrategyCommand]:
         """React to a fill and emit strategy events."""
 
     @abstractmethod
     async def on_position_update(
         self, position: Any, ctx: StrategyContext
-    ) -> list["StrategyCommand"]:
+    ) -> list[StrategyCommand]:
         """React to a position update and emit strategy events."""
 
 

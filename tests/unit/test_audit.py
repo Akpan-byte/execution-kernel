@@ -5,6 +5,7 @@
 # WHY: Phase 0 deliverable requires a verified, durable rotating audit logger.
 
 """Unit tests for ``execution_kernel.audit.AuditLogger``."""
+# ruff: noqa: D103
 
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ import asyncio
 import gzip
 import json
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -37,7 +38,8 @@ def _read_active_records(logger: AuditLogger) -> list[dict]:
 def _read_segment_records(segment: Path) -> list[dict]:
     """Read records from an archived segment, handling gzip compression."""
     if segment.suffix == ".gz":
-        raw = gzip.open(segment, "rt", encoding="utf-8").read()
+        with gzip.open(segment, "rt", encoding="utf-8") as src:
+            raw = src.read()
     else:
         raw = segment.read_text(encoding="utf-8")
     return [json.loads(line) for line in raw.splitlines() if line]
@@ -259,7 +261,7 @@ def test_len_and_iter_reflect_active_file(tmp_path: Path) -> None:
 # Path builder / async / lifecycle tests
 # ---------------------------------------------------------------------------
 def test_build_path_uses_utc_date(tmp_path: Path) -> None:
-    ts = datetime(2026, 8, 9, tzinfo=timezone.utc)
+    ts = datetime(2026, 8, 9, tzinfo=UTC)
     path = AuditLogger.build_path(tmp_path, "kernel", timestamp=ts)
     assert path == tmp_path / "kernel-20260809.jsonl"
     assert path.parent == tmp_path
@@ -267,7 +269,7 @@ def test_build_path_uses_utc_date(tmp_path: Path) -> None:
 
 def test_build_path_defaults_to_today(tmp_path: Path) -> None:
     path = AuditLogger.build_path(tmp_path, "kernel")
-    today = datetime.now(timezone.utc).strftime("%Y%m%d")
+    today = datetime.now(UTC).strftime("%Y%m%d")
     assert path == tmp_path / f"kernel-{today}.jsonl"
 
 

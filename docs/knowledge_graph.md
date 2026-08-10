@@ -37,7 +37,7 @@ flowchart TB
         PX["ProjectX / Rithmic / Tradovate"]
         HL["Hyperliquid"]
         Drive["Google Drive (backup)"]
-        VPS["Dublin VPS 192.3.67.109"]
+        VM["This VM (burn-in host now; dedicated VM later)"]
     end
 
     Mesh -->|delegates / monitors| Kernel
@@ -53,7 +53,7 @@ flowchart TB
     BrokerAdapters -->|live crypto| HL
     BrokerAdapters -->|live prediction| PM
     Kernel -->|data backup| Drive
-    Kernel -.->|deployed on| VPS
+    Kernel -.->|burn-in on| this VM["This VM (burn-in host)"]
     CP -->|serves| Dashboard["GitHub Pages dashboard"]
 ```
 
@@ -65,7 +65,7 @@ flowchart TB
 |------|------|------------|
 | AkpanBrain mesh | Multi-agent coordination layer; agents delegate tasks and log to shared memory. | Brain API, `brain log/remember/recall` |
 | Brain API (`localhost:8199`) | Episodic + semantic memory gateway. | `agent_log.py`, `brain` CLI |
-| Dublin VPS (`192.3.67.109:22822`) | Production host for data collectors and (future) live kernel. | SSH, systemd, Docker |
+| Dublin VPS (`192.3.67.109:22822`) | Production host for data collectors. Live kernel burn-in runs on **this VM** instead; a dedicated trading VM comes later. | SSH, systemd, Docker |
 | Polymarket CLOB | Prediction-market order book for UP/DOWN contracts. | HTTP CLOB API |
 | ProjectX / Rithmic / Tradovate | Futures / CEX broker backends. | SDK adapters |
 | Hyperliquid | Crypto perpetuals exchange. | REST/WS |
@@ -113,6 +113,8 @@ flowchart TB
 | Component | Location | Responsibility |
 |-----------|----------|----------------|
 | Static dashboard | `docs/index.html` | GitHub Pages UI polling the Control Plane API. |
+| Burn-in entrypoint | `scripts/run_live.py` | `--dry-run`/`--no-dashboard` flags + `EK_*` env config; live ProjectX via `TradingSuite.create` vs paper dry-run; startup + periodic reconcile; risk caps; kill switch; in-process uvicorn dashboard. |
+| Burn-in runbook | `docs/live_burnin_runbook.md` | Operators handle live burn-in: env setup, startup/shutdown, reconcile verification, kill switch, comparison protocol vs legacy engines, dedicated-VM migration. |
 | Pages workflow | `.github/workflows/pages.yml` | Deploys `docs/` to GitHub Pages on every push. |
 | Sync script | `scripts/sync-to-github.sh` | Local cron helper to commit + push changes. |
 | Knowledge graph | `docs/knowledge_graph.md` | This file. |

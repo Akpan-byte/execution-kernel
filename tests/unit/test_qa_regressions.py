@@ -5,8 +5,10 @@
 #   - Added tests for OrderManager working-order tracking + MISSING_ORDER
 #     reconcile detection, and RiskGuard kill-switch wiring via fills and
 #     account snapshots.
-# WHY: The swarm static audit found these state-machine and wiring gaps; these
-#      tests prevent regression on the live path.
+# 2026-08-10  qa-agent
+#   - Updated hard-coded slot-id assertion to the new account-scoped format
+#     (kernel_id:account_id:tag:symbol).
+# WHY: Slot IDs now include account_id to prevent cross-account contamination.
 
 """QA regression tests for failure rollback paths."""
 
@@ -19,7 +21,7 @@ import pytest
 from execution_kernel.account.account import Account
 from execution_kernel.broker.paper import PaperBrokerAdapter
 from execution_kernel.config import KernelConfig
-from execution_kernel.events import AccountSnapshotReceived
+from execution_kernel.events import AccountSnapshotReceived, OrderCancelled
 from execution_kernel.kernel import ExecutionKernel
 from execution_kernel.strategy.commands import EnterPosition, FlattenSlot
 from execution_kernel.strategy.slot import SlotState
@@ -87,7 +89,7 @@ async def test_failed_entry_rolls_back_slot_to_flat() -> None:
     )
     assert not result[0]["ok"]
 
-    slot = kernel.get_slot("qa-entry:strat:NQ")
+    slot = kernel.get_slot("qa-entry:paper:strat:NQ")
     assert slot is not None
     assert slot.state == SlotState.FLAT
     assert slot.qty == 0
@@ -140,9 +142,15 @@ async def test_order_manager_tracks_working_orders_and_reconcile_detects_missing
     order_id = result[0]["order_id"]
     assert order_id in kernel.order_manager._working_orders
 
-    # Cancel the kernel order so it leaves the working-order book.
+    # Cancel the kernel order. Under the broker-authoritative model the local
+    # working-order book keeps the order until the broker emits OrderCancelled.
     cancel_res = await kernel.order_manager.cancel_order(order_id, broker)
     assert cancel_res.success
+    assert order_id in kernel.order_manager._working_orders
+
+    kernel.order_manager.on_broker_event(
+        OrderCancelled(broker_order_id=order_id)
+    )
     assert order_id not in kernel.order_manager._working_orders
 
     # Place an order directly with the broker, bypassing the kernel.

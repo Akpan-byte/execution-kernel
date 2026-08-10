@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
@@ -89,14 +90,12 @@ class KernelConfig:
                 raise
             os.replace(tmp, path)
         except OSError:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp)
-            except OSError:
-                pass
             raise
 
     @classmethod
-    def from_dict(cls, raw: Any) -> "KernelConfig":
+    def from_dict(cls, raw: Any) -> KernelConfig:
         if not isinstance(raw, dict):
             raise ConfigValidationError("expected dict")
         data_dir = _resolve_data_dir(raw.get("data_dir"))
@@ -116,7 +115,7 @@ class KernelConfig:
         return cls(**kwargs)
 
     @classmethod
-    def from_file(cls, path: Path) -> "KernelConfig":
+    def from_file(cls, path: Path) -> KernelConfig:
         try:
             text = path.read_text(encoding="utf-8")
         except OSError as exc:

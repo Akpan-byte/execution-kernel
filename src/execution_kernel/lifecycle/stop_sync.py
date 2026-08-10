@@ -1,13 +1,23 @@
 # CHANGE_SUMMARY
 # 2026-08-09  antigravity
 #   - Implemented StopSyncEngine: multi-TP/SL/trailing stops.
-# WHY: Phase 4 — kernel needs to track stop/target levels per slot.
+# 2026-08-10  qa-agent
+#   - Fixed update_stop_plan to reset the triggered set so new levels are not
+#     masked by previous triggers.
+#   - Added reduce_only to StopAction so downstream order placement can enforce
+#     reduce-only semantics.
+# WHY: Hardening review found that replacing a stop/target plan could leave
+#      stale trigger flags and that emitted stop actions lacked reduce-only
+#      metadata required by OCO/order placement.
 
 """Protective-stop, target, and trailing-stop synchronisation engine."""
 
 from __future__ import annotations
+
 from dataclasses import dataclass, field
-from execution_kernel.types import StopPlan, TargetPlan, TrailingConfig, Direction
+
+from execution_kernel.types import Direction, StopPlan, TargetPlan
+
 
 @dataclass(frozen=True, slots=True)
 class StopAction:
@@ -16,6 +26,7 @@ class StopAction:
     action_type: str  # 'STOP' or 'TARGET'
     price: float
     qty: int
+    reduce_only: bool = True
 
 @dataclass(slots=True)
 class _SlotStopState:
@@ -23,8 +34,10 @@ class _SlotStopState:
     target_plan: TargetPlan | None
     entry_price: float
     direction: Direction
-    trailing_prices: dict[int, float] = field(default_factory=dict)  # level_idx -> current trail stop price
-    triggered: set[tuple[str, int]] = field(default_factory=set)  # (action_type, level_idx)
+    # level_idx -> trail price
+    trailing_prices: dict[int, float] = field(default_factory=dict)
+    # (action_type, level_idx)
+    triggered: set[tuple[str, int]] = field(default_factory=set)
 
 @dataclass(slots=True)
 class StopSyncEngine:
@@ -66,7 +79,8 @@ class StopSyncEngine:
         state.stop_plan = stop_plan
         if target_plan is not None:
             state.target_plan = target_plan
-        # Reset trailing prices for new plan
+        # Reset trigger state and trailing prices for the new plan
+        state.triggered.clear()
         state.trailing_prices.clear()
         if stop_plan:
             for i, level in enumerate(stop_plan.levels):
@@ -78,7 +92,7 @@ class StopSyncEngine:
         state = self._slots.get(slot_id)
         if state is None:
             return []
-        
+
         actions: list[StopAction] = []
         direction = state.direction
         is_long = direction == Direction.LONG
@@ -89,18 +103,18 @@ class StopSyncEngine:
                 if level.trailing is None:
                     continue
                 trailing = level.trailing
-                
+
                 # Check activation price
                 if trailing.trigger_threshold is not None:
                     if is_long and current_price < trailing.trigger_threshold:
                         continue
                     if not is_long and current_price > trailing.trigger_threshold:
                         continue
-                
+
                 offset = trailing.distance
                 base_price = level.price if level.price is not None else state.entry_price
                 current_trail = state.trailing_prices.get(i, base_price)
-                
+
                 # Ratchet the trailing stop
                 if is_long:
                     new_trail = current_price - offset
@@ -111,20 +125,24 @@ class StopSyncEngine:
 
         # Check stop levels
         if state.stop_plan:
-            for i, level in enumerate(state.stop_plan.levels):
+            for i, slevel in enumerate(state.stop_plan.levels):
                 if ('STOP', i) in state.triggered:
                     continue
-                
-                base_price = level.price if level.price is not None else state.entry_price
+
+                base_price = slevel.price if slevel.price is not None else state.entry_price
                 stop_price = state.trailing_prices.get(i, base_price)
-                
+
                 triggered = False
-                if level.price is not None or i in state.trailing_prices:
+                # Only price-driven or active trailing stops may trigger here.
+                # Indicator-driven levels with price=None and no trailing config
+                # are intentionally ignored until an external predicate fires them.
+                price_driven = slevel.price is not None or i in state.trailing_prices
+                if price_driven:
                     triggered = (
                         (is_long and current_price <= stop_price) or
                         (not is_long and current_price >= stop_price)
                     )
-                
+
                 if triggered:
                     state.triggered.add(('STOP', i))
                     actions.append(StopAction(
@@ -132,21 +150,22 @@ class StopSyncEngine:
                         level_idx=i,
                         action_type='STOP',
                         price=stop_price,
-                        qty=level.qty,
+                        qty=slevel.qty,
+                        reduce_only=slevel.reduce_only,
                     ))
 
         # Check target levels
         if state.target_plan:
-            for i, level in enumerate(state.target_plan.levels):
+            for i, tlevel in enumerate(state.target_plan.levels):
                 if ('TARGET', i) in state.triggered:
                     continue
-                
-                if level.price is None:
+
+                if tlevel.price is None:
                     continue
-                    
+
                 triggered = (
-                    (is_long and current_price >= level.price) or
-                    (not is_long and current_price <= level.price)
+                    (is_long and current_price >= tlevel.price) or
+                    (not is_long and current_price <= tlevel.price)
                 )
                 if triggered:
                     state.triggered.add(('TARGET', i))
@@ -154,8 +173,9 @@ class StopSyncEngine:
                         slot_id=slot_id,
                         level_idx=i,
                         action_type='TARGET',
-                        price=level.price,
-                        qty=level.qty,
+                        price=tlevel.price,
+                        qty=tlevel.qty,
+                        reduce_only=tlevel.reduce_only,
                     ))
 
         return actions

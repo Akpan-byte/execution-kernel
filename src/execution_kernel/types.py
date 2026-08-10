@@ -17,8 +17,13 @@
 # 2026-08-09  qa-agent
 #   - Removed duplicate NewType TimeInForce alias that shadowed the canonical
 #     TimeInForce enum, which broke mypy type checking.
+# 2026-08-10  qa-agent
+#   - Corrected OrderStatus and OrderType docstrings so they no longer claim
+#     internal enum values match ProjectX SDK values (they are mapped in
+#     broker/projectx.py).
 # WHY: One canonical definition prevents the two modules from drifting and lets
 #      broker.adapter source all result types from execution_kernel.types.
+#      Accurate docstrings avoid future adapter authors copying wrong SDK values.
 
 """Pure-Python core types for the execution kernel.
 
@@ -30,7 +35,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Any, NewType
 
 # ---------------------------------------------------------------------------
@@ -51,7 +56,7 @@ Symbol = NewType("Symbol", str)
 # ---------------------------------------------------------------------------
 
 
-class Side(str, Enum):
+class Side(StrEnum):
     """Order / fill side."""
 
     BUY = "buy"
@@ -70,7 +75,7 @@ class Side(str, Enum):
         return Side.SELL if self is Side.BUY else Side.BUY
 
 
-class Direction(str, Enum):
+class Direction(StrEnum):
     """Position direction."""
 
     LONG = "Long"
@@ -100,7 +105,7 @@ class Direction(str, Enum):
         return cls.LONG if sign >= 0 else cls.SHORT
 
 
-class OrderSide(str, Enum):
+class OrderSide(StrEnum):
     """Internal order side with canonical string values."""
 
     BUY = "buy"
@@ -119,9 +124,9 @@ class OrderSide(str, Enum):
 class OrderStatus(Enum):
     """Canonical order status codes.
 
-    Compatible with ProjectX:
-        0 = NONE, 1 = OPEN, 2 = FILLED, 3 = CANCELLED,
-        4 = EXPIRED, 5 = REJECTED, 6 = PENDING.
+    These are internal kernel values; ``broker/projectx.py`` maps ProjectX SDK
+    values (0 = NONE, 1 = OPEN, 2 = FILLED, 3 = CANCELLED, 4 = EXPIRED,
+    5 = REJECTED, 6 = PENDING, 7 = PARTIAL) to these codes.
     """
 
     PENDING = 0
@@ -153,9 +158,9 @@ class OrderStatus(Enum):
 class OrderType(Enum):
     """Canonical order type codes.
 
-    Compatible with ProjectX:
-        0 = UNKNOWN, 1 = LIMIT, 2 = MARKET, 3 = STOP_LIMIT, 4 = STOP,
-        5 = TRAILING_STOP, 6 = JOIN_BID, 7 = JOIN_ASK.
+    These are internal kernel values; ``broker/projectx.py`` maps ProjectX SDK
+    values (0 = UNKNOWN, 1 = LIMIT, 2 = MARKET, 3 = STOP_LIMIT, 4 = STOP,
+    5 = TRAILING_STOP) to these codes and converts back on placement.
     """
 
     MARKET = 0
@@ -470,6 +475,9 @@ class WorkingOrder:
         filled = self.filled_qty
         if self.fill_volume is not None:
             filled = self.fill_volume
+        assert qty is not None and size is not None
+        if filled is None:
+            filled = 0
         if qty <= 0:
             raise ValueError("qty must be positive")
         if not 0 <= filled <= qty:
@@ -485,7 +493,10 @@ class WorkingOrder:
 
     @property
     def remaining_qty(self) -> int:
-        return self.qty - self.filled_qty
+        qty = self.qty
+        filled = self.filled_qty
+        assert qty is not None and filled is not None
+        return qty - filled
 
     @property
     def remaining_size(self) -> int:
